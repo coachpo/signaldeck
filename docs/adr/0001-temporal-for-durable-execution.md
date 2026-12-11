@@ -1,8 +1,10 @@
-# 执行引擎比较
+# ADR 0001：Temporal 是唯一持久执行引擎
 
-Temporal 是 SignalDeck 唯一的持久执行引擎。本文记录选型依据：Temporal、Prefect、Hatchet 三个候选探针在同一组场景下的观测、适配成本和复现方式。场景为：A 完成后 B/C 并行、B 的后继 E 不等待 C、D 等待 B/C；多轮 Agent 在模型与工具结果确认后中断 Worker；两个 Run 使用不同的动态工具 schema；取消、总 deadline、固定制品和重复启动。探针使用真实本地引擎与 Pydantic AI，外部模型和业务调用由可计数的本地 fake 替代；探针结论不代表产品验收，产品的执行架构见[架构说明](架构说明.md)。
+Temporal 是 SignalDeck 唯一的持久执行引擎。本文记录选型依据：Temporal、Prefect、Hatchet 三个候选探针在同一组场景下的观测与适配成本。场景为：A 完成后 B/C 并行、B 的后继 E 不等待 C、D 等待 B/C；多轮 Agent 在模型与工具结果确认后中断 Worker；两个 Run 使用不同的动态工具 schema；取消、总 deadline、固定制品和重复启动。探针使用真实本地引擎与 Pydantic AI，外部模型和业务调用由可计数的本地 fake 替代；探针结论不代表产品验收，产品的执行架构见[架构说明](../../ARCHITECTURE.md)。
 
 ## 决定
+
+决策于 2026-09-08 记录；依据见仓库历史 `afe9e1efebb992170cd52cb3341c0ad7b83f20ac`。
 
 选择 Temporal。Worker 被 SIGKILL 后，它直接依靠历史恢复已确认的模型/工具调用和成功的兄弟节点；官方 `TemporalDurability` 支持在 Agent 构造时注册稳定 ID 的动态工具集，新增业务工具不需要在 Worker 注册插件函数。代价是工作流代码的确定性约束、独立的引擎进程，以及旧 Worker 制品的保留与路由。
 
@@ -28,28 +30,6 @@ Hatchet 已证明 durable child 检查点恢复、并发和直接任务取消，
 
 任何探针都未覆盖：平台事务 outbox 与原子 Run/快照保存、永久 Run 身份（Temporal `REJECT_DUPLICATE` 也受 namespace retention 限制）、MCP Streamable HTTP、unknown 写入核实、定时任务的时区/重叠/错过触发、完整的 core/plugin 制品路由与升级，以及生产 PostgreSQL 部署。
 
-## 复现
+探针命令和观察边界见[后端复现说明](../../backend/docs/engine-probes.md)。
 
-三个探针各自锁定依赖（目录内的 `requirements.lock`，Hatchet 引擎版本见 `engine.py`），不导入 `backend/app` 或测试代码，也不需要 Docker、账号、真实模型或应用数据库。Temporal 探针的 `TEMPORAL_CLI` 缺省为 `/tmp/sd-temporal-bin/temporal`，安装方式见[贡献指南](../CONTRIBUTING.md#测试数据库与-e2e-环境)。从仓库根目录运行：
-
-```bash
-# Temporal
-uv venv /tmp/sd-temporal-probe-venv --python 3.13
-uv pip install --python /tmp/sd-temporal-probe-venv/bin/python --require-hashes \
-  -r backend/experiments/engines/temporal/requirements.lock
-/tmp/sd-temporal-probe-venv/bin/python backend/experiments/engines/temporal/probe.py
-
-# Prefect：参数为新的证据目录，可省略
-backend/experiments/engines/prefect/run.sh [EVIDENCE_DIR]
-
-# Hatchet
-backend/experiments/engines/hatchet/run.sh
-```
-
-| 探针 | 端口与变量 | 输出 | 退出码 0 表示 |
-| --- | --- | --- | --- |
-| Temporal | 固定使用 `127.0.0.1:17233`，端口被占用即失败；与 E2E 默认 Temporal 端口相同，二者默认不能同时运行 | 打印 evidence JSON，其中 `root` 为新建的临时目录，含 `evidence.json`、独立 I/O 台账 `events.jsonl`、Workflow 历史及 server/worker 日志 | 全部断言通过 |
-| Prefect | `SD_PREFECT_PORT`（缺省 44217），端口被占用即失败；`SD_PREFECT_VENV` 指定可复用的 venv（缺省建在证据目录内） | 证据目录缺省为新建的 `/tmp/sd-prefect-evidence.*`，已含 `server.log` 的目录被拒绝；内含 server 日志，以及 probe、cancel_probe、crash_ownership_probe、auto_recovery_probe 各自的日志和 `report.json` | probe、cancel_probe、auto_recovery_probe 的断言通过，crash_ownership_probe 在 20 秒内进入终态；只设 flow retries 时的 `Crashed` 对照不做断言，结果只记录在该子探针的 `report.json`（`state`、`automaticRecoveryPassed`） |
-| Hatchet | `SD_HATCHET_GRPC_PORT`（缺省 17079）、`SD_HATCHET_API_PORT`（缺省 28249） | 新建并打印的 `/tmp/signaldeck-hatchet.*`，保留 venv、embedded PostgreSQL 数据、日志、`events.jsonl` 和 `report.json`；引擎 token 文件权限为 0600，退出时删除 | 观测完成且正向断言通过；父子取消等负面结果和未验证项只记录在 `report.json` |
-
-官方依据：[Pydantic AI Temporal](https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/)、[Prefect](https://pydantic.dev/docs/ai/capabilities/durable_execution/prefect/)、[Hatchet durable tasks](https://docs.hatchet.run/v1/durable-tasks)。
+候选框架参考：[Pydantic AI Temporal](https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/)、[Pydantic AI Prefect](https://pydantic.dev/docs/ai/capabilities/durable_execution/prefect/)、[Hatchet durable tasks](https://docs.hatchet.run/v1/durable-tasks)。

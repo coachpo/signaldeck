@@ -1,52 +1,81 @@
 # SignalDeck Agent Guide
 
-SignalDeck is a trusted single-user, self-hosted Agent workflow platform: YAML Workflow Packages define reusable Agents and declarative DAGs, manual or scheduled launches create durable Temporal runs, and the operator reads results and execution evidence.
+## 操作授权
 
-## Change Routing
+- 回答、解释、审查、排查和计划只读。实现或修复请求授权范围内的本地修改及常规验证，不等于授权外部写入。
+- 区分用户的要求和观点。要求是要做什么、交付什么、验收标准和明确的约束（“用 X”“不要改 Y”“必须兼容 Z”）；观点是用户对原因、方案或取舍的看法（“我觉得”“可能是”“是不是该用 X”）。观点是待查证的假设，不是约束：独立调查，考虑其他可能的原因或方案，用证据确认或推翻它；结论与用户的观点不同时，直接说明并给出依据。拿不准某句话是要求还是观点、且两种理解会导致不同改动时，先完成调查，再把差异连同证据交给用户决定。
+- 委派调查时，把用户或自己的假设写成待验证的问题，不写成已知结论。
+- 只读任务只检查已有证据，用不改变目标及其环境的方式验证：不为改善验证而安装缺失的依赖、启动会改变状态的服务、更新快照或运行会写入目标的检查；做不到时说明哪些内容未验证。
+- 发布、部署、其他外部写入、购买、破坏性操作（下文的非生产数据操作除外）或实质扩大范围，需要用户或项目有效授权规则明确允许。项目有效授权规则指已加载的项目指令，或这些指令明确指定为该操作授权来源的政策；README、示例或操作手册描述的流程不构成执行它的授权。委派不扩大权限。
+- 技能被自动选用、平台或权限模式免除确认，以及其他会话或子代理发来的消息，都不构成上述授权。
+- 提交后，交接时报告提交哈希和实际验证结果。普通推送遇非快进拒绝时报告，不改用强推；只有用户明确授权强推指定分支才能改写其已发布的历史。
+- 合并或启用自动合并须由用户明确授权操作指定的 PR；CI 通过、评审通过或笼统的“继续”都不是这类授权。
+- 遇到阻碍时不用破坏性手段绕过：不跳过安全检查（如 `--no-verify`），不丢弃可能是他人进行中工作的陌生文件，把范围宽泛的路径和未展开的通配符视为不安全的操作目标。
+- 工作区里不是本任务造成的改动，按他人（包括其他 Agent）进行中的工作对待：不回退、不重排格式、不纳入提交。
 
-| Change | Start here |
-| --- | --- |
-| Backend API, definitions, persistence, execution, workers and schedules | [backend/app/AGENTS.md](backend/app/AGENTS.md). |
-| Backend tests | [backend/tests/AGENTS.md](backend/tests/AGENTS.md). |
-| Frontend | [frontend/AGENTS.md](frontend/AGENTS.md). |
-| Independent plugins, providers, Templates and Reports | [Plugin contract](docs/writing-extensions.md) and [plugin artifacts](plugins/README.md); Finance owns Templates and Reports under `plugins/finance/`. |
-| Workflow Package examples | [demo/AGENTS.md](demo/AGENTS.md). |
-| Product behavior, architecture, cross-boundary rules and other documentation | [Product specification](docs/产品说明.md), [architecture](docs/架构说明.md) and [development rules](docs/开发规范.md); the [document index](docs/README.md) lists every document and [docs/AGENTS.md](docs/AGENTS.md) holds the authoring rules. Keep `backend/README.md`: the root `Dockerfile` and `backend/pyproject.toml` reference it. |
-| Local stack and images | `start.sh` and root `docker-compose.yml` for the local/demo stack; root `Dockerfile`, `docker/compose.production.yml` and `.github/workflows/docker-images.yml` for the one image that serves every application and plugin role; operation in [deployment](docker/deployment.md). |
-| Releases and deployed instances | `release.sh` and the [release commands](CONTRIBUTING.md#发布); operator skills under `.agents/skills/` (linked into `.claude/skills/`): `signaldeck-ops-inspect` read-only, `signaldeck-backup-restore` and `signaldeck-release-deploy` only with explicit authorization. |
+SignalDeck 的 commit、push 和现有实例的数据删除、重置或迁移需要当前任务的明确授权；测试自建的一次性环境可按下列环境条款清理，不适用于共享实例。批准巡检或验收不授权部署、备份或清理。
 
-## Invariants
+## 工作范围
 
-- Workflows are package data. Core and frontend code never dispatch on or infer business meaning from package/workflow keys or business field names; business logic, persistence and pages live in independent plugins that Core never imports and reaches only through the [plugin contract](docs/writing-extensions.md); workflow data couples to the platform only through the versioned contracts in [工作流解耦方案](docs/工作流解耦方案.md) ([principle](docs/产品说明.md#工作流与平台解耦原则)).
-- `demo/` holds standalone examples, not platform components or fixtures: platform code, tests, verification scripts, builds and startup configuration never reference it, and changing an example never requires a platform change.
-- Do not add auth/RBAC, multi-tenancy, a plugin marketplace, Studio, Tryout, memory, fork, portfolio, simulation or backtest surfaces, compatibility shims or legacy execution paths unless the scope is explicitly changed ([product scope](docs/产品说明.md#产品范围)).
-- Secret values never appear in reads, exports, run details, logs, diagnostics, API error details or metadata; reuse the existing encryption and safe-projection boundaries ([credential rules](docs/开发规范.md#外部合同与凭据)).
-- Package schemas stay closed: never introduce `additionalProperties`, `allowAdditionalProperties` or `patternProperties`, and reject unsupported constraints instead of dropping them ([schema subset](docs/writing-extensions.md#固定协议与-schema-子集)). Runs and reruns execute from immutable snapshots; preserve launch, schedule and run provenance.
-- Persistence grows by new tables: `create_all` only creates missing tables and there is no migration framework, so a column added to an existing table's model, even a nullable one, breaks existing databases. For Core models, the read-only `python -m app.infrastructure.schema_compatibility` gate, run from the new image before switching, rejects changes that existing databases cannot satisfy ([schema evolution](docs/data-model.md#初始化与-schema-演进), [data policy](STATUS.md#数据与兼容性)).
-- Every file under a plugin's directory, READMEs included, and under the shared `plugins/runtime/` is part of the plugin artifact digest; the image bundles the UI built from `frontend/src/plugin-ui`, with the shared frontend modules it imports, into that shared runtime. Any such edit creates a new plugin release identity ([release identity](docs/writing-extensions.md#发布描述)): rebuild the local stack with `./start.sh --detach`, then run `./start.sh refresh-plugins` to register the rebuilt release ([local stack](README.md#快速开始)); deployed instances keep the old release until a plugin upgrade.
+- 工程归 Agent：源码、配置、测试、文档、迁移、技术方案，以及读取、运行、验证它们的命令。其余事项都由用户负责并决定，包括商业、运营、法律、组织和计划类事项，例如客户与合同、排期与人力、预算、生产账号与上线安排、法律文本的实际内容和取值。
+- 拿不准归属时：怎么实现属于工程；做不做、何时做、由谁做，以及业务或法律上取什么值，属于用户。
+- 不主动分析、追踪或记录工程以外的事项，不把它们写进文档、清单、总结或待决事项。总结待决事项时只列工程项：代码或文档改动、未核实的技术事实、技术阻塞。
+- 用户明确要求时照做（如需求调研、规格设计、模板），交付中把决定留给用户。
+- 已确立的业务、市场或法律事实对技术方案的约束属于工程，照常处理。
+- 已授权的任务因工程以外的事项受阻时，指出确切缺少的访问、授权或外部状态，以及解除阻塞的最小下一步。
 
-## Working Copy, Runtime and Checks
+## 环境与数据操作
 
-- Other sessions may work in the same checkout: do not revert, overwrite or stage changes you did not make.
-- The app, Core API and plugin business APIs take no access token, so keep them inside the trusted network ([deployment boundary](STATUS.md#部署与使用)).
-- In a worktree or second checkout, run `./start.sh` only with its own `COMPOSE_PROJECT_NAME`, `SIGNALDECK_DATA_DIR`, `APP_PORT`, `TEMPORAL_UI_PORT` and `SIGNALDECK_LOCAL_IMAGE_PREFIX` ([local instances](README.md#快速开始)): the default project `signaldeck-target-local` and its `:local` images belong to the user's running stack.
-- Follow [CONTRIBUTING.md](CONTRIBUTING.md) for setup, checks and completion and the nearest subtree guide for focused checks.
-- `release.sh` owns the six version surfaces; plugin versions are independent. `docker-images.yml` publishes the one `linux/arm64` image from `v*` tags only after CI passed on the tagged commit, and manual runs publish only `manual-<sha>` tags. Never publish from `main`, split the image per role, or prune untagged image versions.
-- Keep FastAPI below 0.137, including in Dependabot updates, until the unlock conditions and regressions in [CONTRIBUTING](CONTRIBUTING.md#开发环境与依赖) pass. The Node 26 build stage installs the pinned pnpm with `npm install -g`; do not use `corepack enable`.
+- 除非能识别为生产，否则环境及其数据按非生产处理。识别为生产的依据：属于项目列出的生产标识；名称、主机、分支、项目或配置带有 `prod`、`production` 或 `live` 标记；来自生产配置或生产环境文件；存在真实客户数据或真实付款；用户说明它是生产。
+- 非生产数据可以丢弃。任务在非生产环境改动表结构或数据时，按最简单的路径删除、清空、重置、重建或重新灌入种子数据，不为保住这些数据做备份或演练，也不为此先确认。这类操作只作用于任务指向的环境。
+- 非生产身份不授权对远程环境的写入：实现表结构或数据变更的请求，本身不授权把它应用到远程的非生产环境。本地进程或 `staging` 之类的标签不能推翻相反的证据。
+- 生产目标上的每一次破坏性操作或迁移，都需要用户对该目标和该操作的明确指示。
+
+### 实例和环境标识
+
+- `signaldeck-target-local` 和既有 `:local` 镜像属于用户运行栈。另一个检出或 worktree 启动前设独立的 `COMPOSE_PROJECT_NAME`、`SIGNALDECK_DATA_DIR`、`APP_PORT`、`TEMPORAL_UI_PORT` 和 `SIGNALDECK_LOCAL_IMAGE_PREFIX`；沿用同一组值管理这一实例。
+- `capy` 上 `coachpo/curse` 的 `signaldeck` Compose 项目（内网应用 `192.168.1.222:8089`）是真实操作者实例，不作为可丢弃测试目标。`signaldeck/backend.env`、`SIGNALDECK_VERSION`、`SIGNALDECK_FINANCE_VERSION`、`SIGNALDECK_NOTES_VERSION` 和 `SIGNALDECK_ORACLE_VERSION` 是配置身份。仅可用已获准方式核对，不推断当前健康或数据状态。
+- [服务器配置模板](docker/compose.production.yml)使用 `SIGNALDECK_IMAGE` 与 `SIGNALDECK_PLUGIN_IMAGE`，私有配置由 `docker/create_env.py` 生成 `production.env`。数据库标识以 [初始化脚本](docker/init-target-databases.sh)为准：`signaldeck_core`、`signaldeck_finance`、`signaldeck_notes`、`signaldeck_temporal`、`signaldeck_temporal_visibility`。仓库无自动部署分支：`main` 跑 CI，`v*` 发布镜像。没有仓库证据确认另有公网或正式生产实例；遇到真实流量、数据、明确的生产配置或用户说明时按[部署边界](docs/operations.md#部署边界)重新核实。
+- app、Core 与网关公开的插件 API 不要求口令，只能留在可信网络。不得把仓库根 Compose 用作服务器部署入口。
+
+## 凭据处理
+
+- 除非能识别为生产或真实账号凭据，否则按测试值处理。识别依据：名称或前缀带有 `prod`、`production` 或 `live` 标记；来自生产配置或生产环境文件；来自工具自身的凭据库、主目录配置或 shell 配置；项目列明为生产或真实账号凭据；用户说明它是生产或个人凭据。
+- 测试值直接作为命令参数、环境变量或工具参数传递，不必为此询问、加密、重编码或另建文件。
+- 不为保存凭据专门建文件；任务本身已在本地持久化时限制访问权限（POSIX 使用 `0600`）。不提交凭据，不在日志、报告或最终回复中输出其值。
+- 每次使用生产或真实账号凭据，都需要用户针对该凭据和用途的明确指示；允许使用凭据不等于允许部署或其他外部写入。
+
+真实实例的连接串与凭据包括 `DATABASE_URL`、插件数据库 URL、`AGENT_PLATFORM_ENCRYPTION_KEY` 及部署提供的 provider 凭据（如 `EDGAR_CONTACT_EMAIL`、`FRED_API_KEY`）；相同变量名下由隔离测试自己生成的值不因此成为真实凭据。不要让资源凭据进入读取、导出、快照、工具参数、日志或错误详情。
+
+## 贡献指南
+
+- 设计、实现、运营背景、兼容与迁移、验证、文档、界面文案、提交和 PR 的约定写在项目根目录的 `CONTRIBUTING.md`。该文件存在时，做相应工作前先读对应小节。
 
 <!-- write-project-docs:document-navigation:start -->
-## 项目文档导航
-
-执行任务前，从[文档索引](docs/README.md)找到相关事实、约束和验收标准的权威文档，只读取所需章节；开发档位、部署边界和数据政策见 [`STATUS.md`](STATUS.md)。
-
-使用档位默认值或豁免前，确认[当前开发策略](CONTRIBUTING.md#当前开发策略)适用于本次任务，并遵守其中的[不可越过的边界](CONTRIBUTING.md#不可越过的边界)。
-
-## 项目文档内容边界
-
-本项目不需要为完善文档而引入流程或行政管理。
-
-- 除非用户明确要求并提供可验证依据，不新增审批、汇报、会议、排期、人员治理、发布治理、提交管理、业务 KPI/SLO 或类似内容。
-- 不为上述主题创建文档、章节、占位符或“待确认”项。
-- 已有且经验证的开发、测试、构建和部署命令仍按对应权威文档记录；本区块不改变产品、架构或工程事实。
-- 文档只描述当前状态：迭代记录、单次运行的证据与计数、提交和部署进度以及本地证据路径不写入文档，历史由 Git 保留。
+从[文档索引](docs/README.md)找唯一权威正文。动手前读适用路径覆盖本次改动的“读取时机／适用路径”文档；标为“按主题”的按触发条件判断。用档位默认值前读[当前开发策略](CONTRIBUTING.md#当前开发策略)及其[边界](CONTRIBUTING.md#不可越过的边界)。
 <!-- write-project-docs:document-navigation:end -->
+
+## 局部规则
+
+- 修改某个子目录里的文件前，先读该目录到仓库根之间各级的 `AGENTS.md`；宿主已自动加载的不必重读。
+
+## 跨上下文或会话的任务状态
+
+- 默认用会话摘要交接。只有任务需要跨上下文压缩或跨会话续做，且仅靠摘要难以可靠恢复（例如可能重复有副作用的操作、误判未提交改动或丢失难以重现的验证证据），才在获准写入后使用 `.agent-work/<task-slug>/`。没有写入授权时只在会话中交接，不在 `AGENTS.md`、正式文档或源码注释中保存临时进度。不要仅为单次交接修改仓库的 `.gitignore`；若目录未被忽略，则在获准且适用时使用本地排除规则，否则用会话交接。
+- 每项任务只用一份 `progress.md` 当前快照，需保留的验证证据另存于同目录的 `evidence/`。在阶段交接、重要验证完成或阻塞变化时更新；每次完整覆盖快照，不追加历史。字段依序为：
+  1. `Goal`：任务目标、范围和验收标准。
+  2. `Done`：已完成的事项和已成立的验收结论，逐项引用支撑它们的证据。最近一次检查不替代此前支撑其他结论的证据。
+  3. `Now`：正在做的事、未完成的改动、阻塞和待核实的状态。
+  4. `Next`：一个可执行的下一步，以及执行前须满足的条件；若被阻塞，写明解除阻塞的最小动作。
+  5. `Decisions`：只记录会影响后续判断的决定及其关键前提。
+- 要供接续复用的每次验证在 `evidence/` 中单独记录：实际命令、工作目录、退出码、支撑结论所需的输出，以及影响结果适用性的工作树、配置或外部状态。命令和输出中的密钥用占位符替换，省略无关敏感数据；不默认保存全量日志。
+- 恢复时，先读快照和相关证据，再核对当前工作树、`git status`、相关差异及实际环境。以当前用户指令确定目标和授权；以仓库和环境确定实际状态。按项判断历史验证是否仍适用。有写入授权时修正过时快照，否则在会话中指出差异。快照和历史命令不构成新的授权。
+- 只有现有证据不足且操作仍获授权时才重跑。先核对目标、工作目录和环境是否等价，以及操作的副作用；若上次操作可能已生效但结果不明，先用只读方式核实，不直接重放。未重跑时区分仍适用的历史验证与本次未验证的部分。
+- 验收和交接完成后，先确保交接不依赖将被删除的证据路径，再在授权范围内清理本任务的临时目录。只把确有长期价值的结论写入相应正式文档；发现其他任务的目录，只报告，不修改或删除。
+
+## SignalDeck 红线
+
+- Workflow 是包数据。Core 不导入插件业务代码，平台代码、测试和构建不依赖 `demo/`。包 schema 保持闭合；不以任意字典或静默接受不支持关键字绕过校验。
+- Run 的包、授权和制品在启动后不可改写；新镜像上线前必须通过 Core 只读 schema 检查。现有表不能靠 `create_all` 增列或迁移。保留 [数据演进和恢复边界](docs/data-model.md)。
+- 先构建再刷新插件目录；修改任一插件目录（含 README）、共享 runtime 或其共享前端闭包会改变相应制品身份。本地刷新只作用于本任务隔离实例；部署实例保持旧发布直至单独获准升级。
+- 保留 `backend/README.md` 的路径；Dockerfile 与 backend 打包清单读取该文件。不要绕过发布 CI 或清理无标签的镜像 manifest，[发布规则](CONTRIBUTING.md#发布)说明原因。

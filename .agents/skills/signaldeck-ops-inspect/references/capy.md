@@ -1,6 +1,6 @@
 # capy adapter
 
-Use this adapter only when the deployment host is `capy` or the request names its `signaldeck` Compose project. It is the single home for capy facts; `STATUS.md` records only the currently deployed identity.
+Use this adapter only when the deployment host is `capy` or the request names its `signaldeck` Compose project. It is the single home for capy facts; [Operations](../../../../docs/operations.md#已有实例) records the last observed deployment identity.
 
 ## Expected topology
 

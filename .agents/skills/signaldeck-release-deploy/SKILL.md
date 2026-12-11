@@ -22,7 +22,7 @@ Script paths below are relative to this skill. Run them from the repository root
 
 ## Preparation
 
-1. Read `STATUS.md`, `CONTRIBUTING.md` and the affected guides. Preserve unrelated local work. Merge, commit and push only within the current authorization, and reach a clean `main` identical to `origin/main`.
+1. Read `docs/operations.md`, `CONTRIBUTING.md` and the affected guides. Preserve unrelated local work. Merge, commit and push only within the current authorization, and reach a clean `main` identical to `origin/main`.
 2. Confirm the latest `main` CI is green before releasing: the tag's image workflow refuses to publish when the release commit's CI is not green, and a red `main` usually stays red.
 3. Run `$signaldeck-ops-inspect` for preflight: current image and version, health, pins, databases, counts, backup capacity and drift.
 
@@ -43,6 +43,6 @@ Script paths below are relative to this skill. Run them from the repository root
 ## Completion
 
 - Never create a GitHub Release, rerun failed workflows, force-push, deploy `latest`, run `deploy.sh restart` or `deploy.sh force` ([pitfalls](../signaldeck-ops-inspect/references/capy.md#deploysh-pitfalls)) or `docker compose down -v`, or upgrade plugins inside an application rollout.
-- Replace the previous deployment paragraph in `STATUS.md` (`## 部署与使用`) with the observed identity: release tag, immutable application image and how it is pinned, the running plugin builds, pending plugin upgrades and the verification time. Gate results and backup IDs stay in the rollout evidence. Commit or push that change only when covered by the current authorization.
+- Replace the previous deployment paragraph in `docs/operations.md` (`## 已有实例`) with the observed identity: release tag, immutable application image and how it is pinned, the running plugin builds, pending plugin upgrades and the verification time. Gate results and backup IDs stay in the rollout evidence. Commit or push that change only when covered by the current authorization.
 - When the deployment repository documents the running release (for example `signaldeck/README.md` on `capy`), update that document within its own repository rules.
 - Lead the handoff with tag and release SHA, CI and image evidence, the immutable image, backup identity, gate results, plugin comparison, stopped or unverified states and required operator actions.

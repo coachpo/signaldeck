@@ -1,19 +1,20 @@
 # SignalDeck 设计系统
 
-界面风格是简约紧凑的企业管理后台和工程师工具：灰白画布、细分隔线、约 14px 正文、统一 4–6px 圆角、表格优先和清晰的键盘 focus。所有模式和插件页面的界面内容遵守[产品界面合同](../docs/产品说明.md#产品范围)；本文件只规定视觉系统和组件用法。
+> **读取时机**：修改前端页面、主题或插件共享 UI 之前。
+> **适用路径**：`frontend/src/pages/**`、`frontend/src/styles/**`、`frontend/src/components/**`、`frontend/src/plugin-ui/**`
+
+界面风格是简约紧凑的企业管理后台和工程师工具：灰白画布、细分隔线、约 14px 正文、统一 4–6px 圆角、表格优先和清晰的键盘 focus。所有模式和插件页面的界面内容遵守[产品界面合同](../../docs/product.md#产品范围)；本文件只规定视觉系统和组件用法。
 
 ## 系统层次
 
 - `src/styles/theme.css` 是唯一的 token 来源，不创建第二个 token 文件。
-- `src/components/ui` 是项目自有的 shadcn/Radix primitive，保持纯展示，不放路由或 API 逻辑。仓库没有 `components.json`，shadcn CLI 的 registry 命令不能直接使用。
-- `src/components/shared` 放可复用的 SignalDeck UI（页面外壳、工具栏、状态面板、状态标记、表格框和对话框），同样只做展示：值、回调、标签、说明和校验信息由调用方传入。页面和 feature 目录拥有业务文案、路由参数、hooks、提交处理、mutation、toast、导航和校验。
-- 插件页面通过 `src/plugin-ui` 构建入口复用主题、侧栏、Markdown、确认框和外观控件；插件自己的业务表单也只使用同一组语义 token，不另建主题。独立打开时显示完整布局，嵌入主站时只渲染业务内容，导航和外观由主站提供；嵌入协议见[统一插件页面](../docs/writing-extensions.md#统一插件页面)。
+- [`src/components/ui`](../src/components/ui/) 是项目自有的 shadcn/Radix primitive，保持纯展示，不放路由或 API 逻辑。仓库没有 `components.json`，shadcn CLI 的 registry 命令不能直接使用。
+- [`src/components/shared`](../src/components/shared/) 放可复用的 SignalDeck UI（页面外壳、工具栏、状态面板、状态标记、表格框和对话框），同样只做展示：值、回调、标签、说明和校验信息由调用方传入。页面和 feature 目录拥有业务文案、路由参数、hooks、提交处理、mutation、toast、导航和校验。
+- 插件页面通过 [`src/plugin-ui`](../src/plugin-ui/) 构建入口复用主题、侧栏、Markdown、确认框和外观控件；插件自己的业务表单也只使用同一组语义 token，不另建主题。独立打开时显示完整布局，嵌入主站时只渲染业务内容，导航和外观由主站提供；嵌入协议见[统一插件页面](../../docs/writing-extensions.md#统一插件页面)。
 
 ## Token
 
-- 颜色使用语义 token：`background`、`foreground`、`card`、`muted`、`accent`、`primary`、`destructive`、`border`、`positive`、`negative`、chart 和 sidebar。`text-positive` 与 `text-negative` 只表达清晰的金融涨跌。
-- Surface 使用 `bg-ui-canvas`、`bg-ui-surface`（及 `-elevated`、`-grouped`、`-inset`、`-chrome` 变体）、`border-ui-separator`、`bg-ui-accent-soft` 和 `shadow-ui-xs|sm|md|lg`，它们映射到 `--ui-*` 变量并保持 light/dark 一致。`--ui-text-secondary` 和 `--ui-text-tertiary` 没有对应的 utility class，只能通过 `var()` 引用。
-- 语义 utility 表达不了的值使用 `--ui-*` 变量，例如 `--ui-space-*`、`--ui-radius-*`、`--ui-shadow-*`、`--ui-z-*`、`--ui-motion-*`、`--ui-layout-*` 和 `--ui-size-*`。
+语义颜色和布局值以 [`theme.css`](../src/styles/theme.css) 为准。正负色只表达明确的金融涨跌；主站与插件使用同一明暗主题语义，不用一次性原色或直接复制 token 值。
 
 ## 布局
 

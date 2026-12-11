@@ -18,7 +18,7 @@ One build from the repository root produces the image that serves every plugin r
 docker build -t signaldeck:local .
 ```
 
-Run a plugin by passing its role as the container command, for example `docker run signaldeck:local notes`. Each role starts from its own virtual environment on port 8000.
+Run a plugin by passing its role as the container command. Use the [Compose service configuration](../docker/compose.production.yml) as the reference for its environment, network and database prerequisites; the image alone cannot start a stateful service without its database. Each role starts from its own virtual environment.
 
 Finance and Notes require `PLUGIN_DATABASE_URL`, pointing to a separately owned PostgreSQL database and role; neither falls back to Core's `DATABASE_URL`. Startup creates only that plugin's missing business tables and its `plugin_operations` journal; table ownership is listed in [data-model.md](../docs/data-model.md#插件业务数据). Oracle has no persistence.
 

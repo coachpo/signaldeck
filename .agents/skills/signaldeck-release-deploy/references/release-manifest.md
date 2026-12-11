@@ -2,7 +2,7 @@
 
 ## Release flow
 
-`release.sh`, its six version surfaces and the tag-triggered, CI-gated image workflow are described in [CONTRIBUTING.md](../../../../CONTRIBUTING.md#发布); image names and tags in [docker/deployment.md](../../../../docker/deployment.md#发布与镜像版本). Do not push `main` while a release is in flight: the CI concurrency group cancels the release commit's CI, and the image workflow then refuses to publish.
+`release.sh`, its six version surfaces and the tag-triggered, CI-gated image workflow are described in [CONTRIBUTING.md](../../../../CONTRIBUTING.md#发布); image names and tags in [docs/operations.md](../../../../docs/operations.md#发布与镜像版本). Do not push `main` while a release is in flight: the CI concurrency group cancels the release commit's CI, and the image workflow then refuses to publish.
 
 ## Acceptance and source identity
 
