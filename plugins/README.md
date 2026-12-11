@@ -73,7 +73,7 @@ Grants and scope binding follow the [resource contract](../docs/writing-extensio
 
 | Resource | Owner | Scope | Required by | Enforcement |
 | --- | --- | --- | --- | --- |
-| `finance-market-data` | `signaldeck/finance` | `allowedSymbols`: unique symbols | `market_data_quote_lookup`, `market_data_history_lookup`, `market_data_ohlcv_lookup`, `indicators_lookup`, `fundamentals_lookup`, `news_lookup`, `social_sentiment_lookup`, `insider_data_lookup`, `holders_lookup`, `analyst_estimates_lookup`, `price_events_lookup`, `research_market_evidence` | Every requested symbol, including a `relative_strength` benchmark, must be allowed, otherwise the plugin rejects the call with `finance_symbol_not_granted`; `price_events_lookup` without `symbols` scans the whole list, at most 50 |
+| `finance-market-data` | `signaldeck/finance` | `allowedSymbols`: unique symbols | `market_data_quote_lookup`, `market_data_history_lookup`, `market_data_ohlcv_lookup`, `indicators_lookup`, `fundamentals_lookup`, `news_lookup`, `social_sentiment_lookup`, `insider_data_lookup`, `holders_lookup`, `analyst_estimates_lookup`, `price_events_lookup`, `research_market_evidence` | Every requested symbol, including a `relative_strength` benchmark, must be allowed, otherwise the plugin rejects the call with `finance_symbol_not_granted`; scope entries and requested symbols compare after trimming and upper-casing, so `msft` grants `MSFT`; `price_events_lookup` without `symbols` scans the whole list, at most 50 |
 | `notes-workspace` | `example/notes` | `collection` | `create`, `search` | Notes are stored in and searched within that collection only |
 
 The other Finance tools (`reports_lookup`, `reports_create`, `research_scope_freeze`, `research_evidence_merge`, `research_report_compile`, `research_reports_create`, `monitor_begin`, `monitor_observe`, `monitor_report_attach`) and all ten Oracle tools require no resource. Bootstrap creates missing resources with the default scopes in [`docker/plugin-defaults.json`](../docker/plugin-defaults.json).
@@ -94,4 +94,4 @@ These tests run the plugins against isolated PostgreSQL databases through a real
 backend/.venv/bin/python plugins/tests/image_smoke.py
 ```
 
-It creates UUID-named databases, starts one container per role, checks Finance HTTP compilation plus MCP report write and query and Notes MCP write and query, then removes its containers and databases. CI runs neither this check nor the Finance-only tests.
+It creates UUID-named databases, starts one container per role, checks Finance HTTP compilation plus MCP report write and query and Notes MCP write and query, then removes its containers and databases. CI does not run this check.

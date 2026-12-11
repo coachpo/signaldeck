@@ -135,6 +135,10 @@ class RuntimeActivities:
 
     @activity.defn
     async def project_agent(self, payload: dict[str, Any]) -> None:
+        if payload["status"] != "running":
+            await asyncio.to_thread(
+                self.projection.close_unconfirmed_calls, payload["invocationId"]
+            )
         await asyncio.to_thread(
             self.projection.record_evidence,
             ExecutionEvidence(

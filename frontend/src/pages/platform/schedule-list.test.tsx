@@ -4,9 +4,9 @@ import { MemoryRouter } from "react-router";
 import { afterEach, expect, it, vi } from "vitest";
 import { stubInsecureContext } from "@/test/insecure-context";
 import { SchedulesPage } from "./schedule-list";
-import { scheduleTriggerDrafts } from "./schedule-drafts";
+import { scheduleDrafts, scheduleTriggerDrafts } from "./schedule-drafts";
 
-afterEach(() => { vi.unstubAllGlobals(); scheduleTriggerDrafts.clear(); });
+afterEach(() => { vi.unstubAllGlobals(); scheduleDrafts.clear(); scheduleTriggerDrafts.clear(); });
 function stubSchedules(trigger: (body: { triggerId: string }) => Response) {
   vi.stubGlobal("fetch", vi.fn(async (url: string, options?: RequestInit) => {
     if (url.endsWith("/workflow-packages")) return new Response(JSON.stringify({ items: [] }));
@@ -54,4 +54,105 @@ it("lists schedules over plain HTTP and uses a new request after an accepted exe
   fireEvent.click(screen.getByRole("button", { name: "立即执行" }));
   await waitFor(() => expect(identities).toHaveLength(2));
   expect(identities[1]).not.toBe(identities[0]);
+});
+const json = (value: unknown, status = 200) =>
+  new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json" } });
+it("shows the stored state after resuming fails with a stored change", async () => {
+  let stored = {
+    id: "s-1", name: "每天整理", packageKey: "p-1", workflowKey: "w-1", parameters: {},
+    cron: "0 9 * * *", timeZone: "UTC", overlapPolicy: "skip", catchupWindowSeconds: 60,
+    paused: true, revision: 1, syncedRevision: 1, syncStatus: "synced", syncErrorCode: null as string | null,
+  };
+  vi.stubGlobal("fetch", vi.fn(async (url: string, options?: RequestInit) => {
+    if (url.endsWith("/workflow-packages")) return json({ items: [] });
+    if (url.endsWith("/schedules")) return json({ items: [stored] });
+    if (url.endsWith("/schedules/s-1") && options?.method === "PATCH") {
+      // The revision is committed before the engine update fails.
+      stored = { ...stored, ...JSON.parse(String(options.body)), revision: 2, syncStatus: "failed", syncErrorCode: "schedule_sync_failed" };
+      return json({ code: "schedule_sync_failed", message: "Schedule synchronization failed" }, 503);
+    }
+    if (url.endsWith("/fires")) return json({ items: [] });
+    if (url.endsWith("/preview")) return json({ scope: "applied", paused: true,
+      timeZone: "UTC", times: [], observedAt: "2026-09-12T08:00:00Z", desiredRevision: 1, syncedRevision: 1 });
+    throw new Error(`Unexpected ${url}`);
+  }));
+  render(schedulesPage());
+  fireEvent.click(await screen.findByRole("button", { name: "恢复" }));
+  expect(await screen.findByText(/修改未能生效，之前的安排可能仍在执行/)).toBeVisible();
+  expect(screen.getByText(/启用尚未确认/)).toBeVisible();
+  expect(screen.getByRole("button", { name: "暂停" })).toBeVisible();
+});
+it("shows a stored deletion that has not taken effect as still being deleted, without advice to save again", async () => {
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+    if (url.endsWith("/workflow-packages")) return json({ items: [] });
+    if (url.endsWith("/schedules")) return json({ items: [{
+      id: "s-1", name: "每天整理", packageKey: "p-1", workflowKey: "w-1", parameters: {},
+      cron: "0 9 * * *", timeZone: "UTC", overlapPolicy: "skip", catchupWindowSeconds: 60, paused: false,
+      revision: 2, syncedRevision: 1, syncStatus: "failed", syncErrorCode: "schedule_sync_failed", desiredDeleted: true,
+    }] });
+    if (url.endsWith("/fires")) return json({ items: [] });
+    if (url.endsWith("/preview")) return json({ scope: "applied", paused: false,
+      timeZone: "UTC", times: [], observedAt: "2026-09-12T08:00:00Z", desiredRevision: 2, syncedRevision: 1 });
+    throw new Error(`Unexpected ${url}`);
+  }));
+  render(schedulesPage());
+  expect(await screen.findByText(/删除尚未生效，之前的安排可能仍在执行/)).toBeVisible();
+  expect(screen.getByText(/正在删除/)).toBeVisible();
+  expect(screen.queryByText(/再次保存/)).not.toBeInTheDocument();
+  expect(screen.queryByText(/启用尚未确认/)).not.toBeInTheDocument();
+});
+const listedSchedule = {
+  id: "s-1", name: "每天整理", packageKey: "p-1", workflowKey: "w-1", parameters: {},
+  cron: "0 9 * * *", timeZone: "UTC", overlapPolicy: "skip", catchupWindowSeconds: 60, paused: false,
+  revision: 1, syncedRevision: 1, syncStatus: "synced", syncErrorCode: null, desiredDeleted: false,
+};
+const storedDeletion = { ...listedSchedule, desiredDeleted: true, revision: 2, syncStatus: "failed", syncErrorCode: "schedule_sync_failed" };
+// Requests to run s-1 now get these answers in turn; a thrown error is a lost response.
+function listSchedules(items: () => object[], ...runAnswers: (() => Response)[]) {
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+    if (url.endsWith("/workflow-packages")) return json({ items: [] });
+    if (url.endsWith("/schedules")) return json({ items: items() });
+    if (url.endsWith("/fires")) return json({ items: [] });
+    if (url.endsWith("/preview")) return json({ scope: "applied", paused: false,
+      timeZone: "UTC", times: [], observedAt: "2026-09-12T08:00:00Z", desiredRevision: 1, syncedRevision: 1 });
+    if (url.endsWith("/schedules/s-1/trigger")) return runAnswers.shift()!();
+    throw new Error(`Unexpected ${url}`);
+  }));
+  render(schedulesPage());
+}
+it("points an unconfirmed run request to the results once the schedule's deletion is stored", async () => {
+  let items: object[] = [listedSchedule];
+  listSchedules(() => items, () => {
+    // Another window stores the schedule's deletion while this response is lost.
+    items = [storedDeletion];
+    throw new TypeError("connection lost");
+  });
+  fireEvent.click(await screen.findByRole("button", { name: "立即执行" }));
+  expect(await screen.findByText(/正在删除/)).toBeVisible();
+  // The deleted schedule can no longer confirm the request, so nothing offers to.
+  expect(screen.queryByText(/请点击“确认执行请求”核对/)).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "确认执行请求" })).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "立即执行" })).toBeDisabled();
+  expect(screen.getByText(/任务可能已经开始/)).toBeVisible();
+  expect(screen.getByRole("link", { name: "查看结果" })).toHaveAttribute("href", "/runs?origin=schedule");
+  await waitFor(() => expect(scheduleTriggerDrafts.has("s-1")).toBe(false));
+  const refresh = new Event("beforeunload", { cancelable: true });
+  window.dispatchEvent(refresh);
+  expect(refresh.defaultPrevented).toBe(false);
+});
+it("keeps a sent run request unconfirmed when confirming it finds the schedule's deletion stored", async () => {
+  let items: object[] = [listedSchedule];
+  listSchedules(() => items, () => { throw new TypeError("connection lost"); }, () => {
+    // Another window stored the schedule's deletion after the first request was sent.
+    items = [storedDeletion];
+    return json({ code: "schedule_not_found", message: "Schedule is unavailable" }, 404);
+  });
+  fireEvent.click(await screen.findByRole("button", { name: "立即执行" }));
+  const confirm = await screen.findByRole("button", { name: "确认执行请求" });
+  await waitFor(() => expect(confirm).toBeEnabled());
+  fireEvent.click(confirm);
+  expect(await screen.findByText(/正在删除/)).toBeVisible();
+  expect(screen.getByText(/任务可能已经开始/)).toBeVisible();
+  expect(screen.getByRole("link", { name: "查看结果" })).toHaveAttribute("href", "/runs?origin=schedule");
+  await waitFor(() => expect(scheduleTriggerDrafts.has("s-1")).toBe(false));
 });

@@ -30,7 +30,13 @@ class ToolEvidenceStore(Protocol):
 
     async def get_operation(self, operation_id: str) -> ToolOperationRecord | None: ...
 
-    async def count_execute_attempts(self, operation_id: str) -> int: ...
+    async def count_execute_attempts(
+        self, operation_id: str, *, excluding_codes: frozenset[str] = frozenset()
+    ) -> int: ...
+
+    async def close_interrupted_attempts(self, operation_id: str, through_attempt: int) -> None:
+        """Record attempts up to this number still running as unknown worker_interrupted."""
+        ...
 
     async def reserve_operation(self, operation: ToolOperationRecord) -> bool:
         """Durably insert before I/O; return False on existing operation ID."""
@@ -78,6 +84,11 @@ class ResourceLimiter(Protocol):
         operation_id: str,
         deadline: datetime,
     ) -> AbstractAsyncContextManager[None]: ...
+
+
+# These attempts ended without an outcome from the plugin because their worker stopped or
+# lost its activity lease. Repeating a read is safe, so they do not use up its attempts.
+_INTERRUPTED_ATTEMPTS = frozenset({"worker_interrupted", "cancelled_effect_unconfirmed"})
 
 
 class ToolGateway:
@@ -152,6 +163,13 @@ class ToolGateway:
             or previous.input_digest != proposed.input_digest
         ):
             return ToolResult(status="failed", code="operation_identity_conflict")
+        if not fresh:
+            # The guard admits no live owner, so an attempt begun before this owner read the
+            # operation and still marked running belongs to a stopped worker.
+            await self.evidence.close_interrupted_attempts(context.operation_id, previous.attempts)
+        # Every request is preceded by its recorded attempt, so a write from an earlier
+        # delivery that never began one (stopped while waiting for a permit) was never sent.
+        write_unconfirmed = tool.effect == "write" and previous.attempts > 0
         if previous.status == "succeeded" and previous.result is not None:
             await self._publish_cache(previous.result)
             return previous.result
@@ -162,11 +180,9 @@ class ToolGateway:
             return await self._complete(
                 context,
                 ToolResult(
-                    status="unknown" if not fresh and tool.effect == "write" else "failed",
+                    status="unknown" if write_unconfirmed else "failed",
                     code=(
-                        "deadline_effect_unconfirmed"
-                        if not fresh and tool.effect == "write"
-                        else "deadline_exceeded"
+                        "deadline_effect_unconfirmed" if write_unconfirmed else "deadline_exceeded"
                     ),
                 ),
             )
@@ -182,11 +198,14 @@ class ToolGateway:
                 if cached.cache_provenance.expires_at > datetime.now(UTC):
                     return await self._complete(context, cached)
         absence_confirmed = False
-        if not fresh and tool.effect == "write":
+        if write_unconfirmed:
             recovered, absence_confirmed = await self._reconcile(release, tool, context)
             if recovered.status != "not_found":
                 return await self._complete(context, recovered)
-        execute_attempts = await self.evidence.count_execute_attempts(context.operation_id)
+        execute_attempts = await self.evidence.count_execute_attempts(
+            context.operation_id,
+            excluding_codes=_INTERRUPTED_ATTEMPTS if tool.effect == "read" else frozenset(),
+        )
         return await self._execute(
             release,
             tool,
@@ -277,12 +296,21 @@ class ToolGateway:
         resources = {ref: context.resource_bindings[ref] for ref in tool.resource_requirements}
         if not resources:
             resources = {"plugin:" + release.plugin_id: {}}
+        admitted = False
         try:
             async with self.limiter.acquire(resources, context.operation_id, context.deadline):
+                admitted = True
                 return await self._network_attempt(
                     release, tool, arguments, context, verify_only=verify_only
                 )
         except Exception:
+            if not admitted:
+                # Without a permit nothing was sent, so the call had no effect.
+                expired = datetime.now(UTC) >= context.deadline
+                return ToolResult(
+                    status="failed",
+                    code="deadline_exceeded" if expired else "external_resource_unavailable",
+                )
             if verify_only:
                 return ToolResult(status="failed", code="plugin_release_unavailable")
             return ToolResult(status="unknown", code="external_resource_interrupted")
@@ -335,11 +363,13 @@ class ToolGateway:
             if arguments is not None and result.status == "not_found":
                 result = ToolResult(status="unknown", code="invalid_transport_result")
         except asyncio.CancelledError:
+            # A retried operation validates again; only a write keeps an unconfirmed effect.
             result = ToolResult(
                 status="failed" if verify_only else "unknown",
                 code=(
                     "cache_validation_cancelled" if verify_only else "cancelled_effect_unconfirmed"
                 ),
+                retryable=verify_only,
             )
             await asyncio.shield(
                 self.evidence.finish_attempt(context.operation_id, attempt, result)

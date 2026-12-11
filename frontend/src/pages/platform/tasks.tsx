@@ -99,6 +99,8 @@ export function TasksPage() {
           </div>
         )}
         {search &&
+          packages.data &&
+          presets.data &&
           !tasks.some((t) => `${t.title} ${t.description}`.includes(search)) &&
           !saved.some((p) => p.name.includes(search)) && (
             <InventoryStatePanel
@@ -106,7 +108,7 @@ export function TasksPage() {
               description="试试其他关键词，或清空搜索。"
             />
           )}
-        {!packages.isPending && !tasks.length && (
+        {packages.data && !tasks.length && (
           <InventoryStatePanel
             title="暂无普通任务"
             description="先在专家工作区导入首批任务定义。"
@@ -126,16 +128,30 @@ export function TasksPage() {
                 className="flex flex-wrap items-center gap-3 rounded-md border border-ui-separator p-3"
               >
                 <div className="min-w-0 flex-1">
-                  <Link
-                    className="font-medium underline underline-offset-4"
-                    to={`/tasks/new?presetId=${encodeURIComponent(p.id)}`}
-                  >
-                    {p.name}
-                  </Link>
-                  {p.needsRevalidation && (
-                    <p className="text-sm text-muted-foreground">
-                      定义已更新，使用前重新核对输入。
-                    </p>
+                  {p.validationStatus === "unavailable" ? (
+                    <>
+                      <p className="font-medium">{p.name}</p>
+                      <p className="text-sm text-muted-foreground">
+                        对应的任务已不可用，可以删除此配置。
+                      </p>
+                    </>
+                  ) : (
+                    <>
+                      <Link
+                        className="font-medium underline underline-offset-4"
+                        to={`/tasks/new?presetId=${encodeURIComponent(p.id)}`}
+                      >
+                        {p.name}
+                      </Link>
+                      <p className="text-sm text-muted-foreground">
+                        {p.hasParameters ? "已保存输入" : "仅收藏任务，不含输入"}
+                      </p>
+                      {p.hasParameters && p.needsRevalidation && (
+                        <p className="text-sm text-muted-foreground">
+                          定义已更新，使用前重新核对输入。
+                        </p>
+                      )}
+                    </>
                   )}
                 </div>
                 <Button
@@ -155,7 +171,7 @@ export function TasksPage() {
                 </Button>
               </div>
             ))}
-          {!saved.length && !presets.isPending && (
+          {presets.data && !saved.length && (
             <p className="text-sm text-muted-foreground">
               填写任务后，可以选择保存常用输入。无需先保存即可执行。
             </p>

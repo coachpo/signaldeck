@@ -16,6 +16,7 @@ import type { RunResult } from "@/lib/types/result";
 import { ResultFreshness } from "./result-freshness";
 import { usePlatformRun } from "@/hooks/use-workflow-platform";
 import { ResultSectionSources } from "./result-sections";
+import { recordedTime } from "./result-context";
 
 export function ResultComparePage() {
   const [search, setSearch] = useSearchParams();
@@ -135,7 +136,7 @@ function ComparisonIdentity({ result }: { result: RunResult }) {
     {result.cancelRequestedAt && <p>已请求取消；已确认的外部操作仍会保留。</p>}
     {(result.status === "queued" || result.status === "running") && <p>执行尚未结束，确认内容可能继续更新。</p>}
     <p>来源：{originLabels[result.origin.kind]} · 数据时间：{result.dataTime ?? "未提供"}</p>
-    <p>创建：{result.createdAt} · 完成：{result.finishedAt ?? "尚未结束"}</p>
+    <p>创建：{recordedTime(result.createdAt)} · 完成：{result.finishedAt ? recordedTime(result.finishedAt) : "尚未结束"}</p>
     {original.isPending && <p>正在读取本次输入…</p>}
     <RequestError error={original.error} retry={() => void original.refetch()} />
     {original.data && <>

@@ -1,6 +1,6 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useUnsavedWork } from "@/hooks/use-unsaved-work";
-import { scheduleTriggerDrafts } from "./schedule-drafts";
+import { forgetSchedule, scheduleTriggerDrafts } from "./schedule-drafts";
 import { ApiRequestError } from "@/lib/api-client";
 import { randomUUID } from "@/lib/random-uuid";
 import { Link } from "react-router";
@@ -40,7 +40,11 @@ function ScheduleRow({
     .sort((a, b) => b.scheduledAt.localeCompare(a.scheduledAt))[0];
   const [triggerId, setTriggerId] = useState(() => scheduleTriggerDrafts.get(s.id) ?? randomUUID());
   const [triggerUncertain, setTriggerUncertain] = useState(scheduleTriggerDrafts.has(s.id));
-  useUnsavedWork(triggerUncertain);
+  // A deleted schedule's run request can no longer be confirmed, so nothing is kept for it.
+  useUnsavedWork(triggerUncertain && !s.desiredDeleted);
+  useEffect(() => {
+    if (s.desiredDeleted) forgetSchedule(s.id);
+  }, [s.desiredDeleted, s.id]);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState<unknown>(null);
   return (
@@ -48,13 +52,12 @@ function ScheduleRow({
       <CardHeader>
         <CardTitle>{s.name}</CardTitle>
         <CardDescription>
-          {taskName} · {s.syncStatus === "synced" ? s.paused ? "已暂停" : "已启用自动执行" : s.paused ? "暂停尚未确认" : "启用尚未确认"} ·{" "}
+          {taskName} · {s.desiredDeleted ? "正在删除" : s.syncStatus === "synced" ? s.paused ? "已暂停" : "已启用自动执行" : s.paused ? "暂停尚未确认" : "启用尚未确认"} ·{" "}
           {s.syncStatus === "synced"
             ? "已生效"
             : s.syncStatus === "failed"
               ? "修改未能生效"
               : "正在应用修改"}
-          {s.desiredDeleted ? " · 正在删除" : ""}
         </CardDescription>
       </CardHeader>
       <CardContent className="flex flex-col gap-3">
@@ -63,7 +66,9 @@ function ScheduleRow({
         </p>
         {s.syncErrorCode && (
           <p className="text-sm text-destructive">
-            修改未能生效，之前的安排可能仍在执行。请打开安排核对设置后再次保存，系统也会继续尝试。
+            {s.desiredDeleted
+              ? "删除尚未生效，之前的安排可能仍在执行。系统会继续尝试，也可以打开安排再次删除。"
+              : "修改未能生效，之前的安排可能仍在执行。请打开安排核对设置后再次保存，系统也会继续尝试。"}
           </p>
         )}
         <AppliedSchedulePreview id={s.id} revision={s.revision} syncStatus={s.syncStatus} />
@@ -88,7 +93,18 @@ function ScheduleRow({
           )}
         </p>
         <RequestError error={error} />
-        {triggerUncertain && <p role="alert" className="text-sm">执行请求尚未确认，任务可能已经开始。请点击“确认执行请求”核对，避免重复执行。</p>}
+        {triggerUncertain && (
+          <p role="alert" className="text-sm">
+            执行请求尚未确认，任务可能已经开始。
+            {s.desiredDeleted ? (
+              <>
+                请<Link className="underline" to="/runs?origin=schedule">查看结果</Link>核对，避免重复执行。
+              </>
+            ) : (
+              "请点击“确认执行请求”核对，避免重复执行。"
+            )}
+          </p>
+        )}
         {notice && (
           <p role="status" className="text-sm">
             {notice}
@@ -123,6 +139,7 @@ function ScheduleRow({
             variant="outline"
             disabled={s.desiredDeleted || mutations.triggerSchedule.isPending}
             onClick={() => {
+              const sentBefore = triggerUncertain;
               scheduleTriggerDrafts.set(s.id, triggerId);
               setTriggerUncertain(true);
               mutations.triggerSchedule
@@ -137,7 +154,8 @@ function ScheduleRow({
                   setTriggerId(randomUUID());
                 })
                 .catch(error => {
-                  if (error instanceof ApiRequestError && [400, 404, 422].includes(error.status)) {
+                  // A deleted schedule refuses every request, so a 404 shows only that a first attempt was never recorded.
+                  if (error instanceof ApiRequestError && ([400, 422].includes(error.status) || (error.status === 404 && !sentBefore))) {
                     setTriggerUncertain(false);
                     scheduleTriggerDrafts.delete(s.id);
                   }
@@ -145,7 +163,7 @@ function ScheduleRow({
                 });
             }}
           >
-            {triggerUncertain ? "确认执行请求" : "立即执行"}
+            {triggerUncertain && !s.desiredDeleted ? "确认执行请求" : "立即执行"}
           </Button>
         </div>
       </CardContent>

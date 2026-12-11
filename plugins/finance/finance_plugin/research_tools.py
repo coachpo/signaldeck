@@ -16,6 +16,7 @@ from .research_market import ResearchMarketInput, execute_market
 from .research_report import compile_research_report
 from .research_report_validation import NY, day_end
 from .schemas.report import ReportRead
+from .symbol_grants import require_granted
 
 PREFIX = "signaldeck/finance/"
 
@@ -113,13 +114,7 @@ def execute(name, arguments, invocation, context, journal):
             cutoff_at=min(day_end(payload.as_of_date), now),
         )
     elif short == "research_market_evidence":
-        binding = invocation.get("resourceBindings", {}).get("finance-market-data", {})
-        allowed = binding.get("allowedSymbols", [])
-        if (
-            "finance-market-data" not in invocation.get("resourceGrants", [])
-            or payload.symbol.upper() not in allowed
-        ):
-            raise ValueError("finance_symbol_not_granted")
+        require_granted(invocation, [payload.symbol])
         result = execute_market(arguments, context)
     elif short == "research_evidence_merge":
         result = merge_evidence(payload)

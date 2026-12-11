@@ -44,10 +44,6 @@ updates:
         update-types: [minor, patch]
 
   - package-ecosystem: docker
-    directories:
-      - /
-      - /plugins/digital_oracle
-      - /plugins/finance
-      - /plugins/notes
+    directory: /
     schedule:
       interval: weekly

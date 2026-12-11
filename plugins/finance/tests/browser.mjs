@@ -1,7 +1,7 @@
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
-import { mkdir, readFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import assert from 'node:assert/strict';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 const require = createRequire(path.join(root, 'frontend/package.json'));
@@ -165,13 +165,27 @@ try {
   await page.getByText('第 2 页', { exact: true }).waitFor();
   assert.equal(await page.locator('#list .entry').count(), 4);
   await page.locator('#mode').click();
+  // A file path, unlike an in-memory file, gets Chromium's own handling of choosing the same file again.
+  const oversized = path.join(artifactDir, 'oversized.md');
+  await writeFile(oversized, '# Oversized\n');
+  const rejectUpload = route => route.fulfill({ status: 413, contentType: 'text/html', body: '<html><head><title>413 Request Entity Too Large</title></head></html>' });
+  await page.route('**/api/reports/upload', rejectUpload);
+  try {
+    for (const attempt of ['first', 'same file again']) {
+      const sent = page.waitForRequest(request => request.url().endsWith('/api/reports/upload')).catch(() => assert.fail(attempt + ' choice must upload'));
+      await page.locator('#file').setInputFiles(oversized);
+      await sent;
+      await page.getByText('文件过大，请缩小文件后重新上传。', { exact: true }).waitFor();
+    }
+  } finally { await page.unroute('**/api/reports/upload', rejectUpload); }
   const pendingUpload = await holdMutation('POST', '**/api/reports/upload');
   try {
-    await page.locator('#file').setInputFiles({ name: 'pending-upload.md', mimeType: 'text/markdown', buffer: Buffer.from('# Uploaded after waiting\n\n- First item\n- **Bold item**\n\n| Name | Value |\n| --- | --- |\n| Example | 42 |\n\n```js\nconst result = 42;\n```') });
+    await page.locator('#file').setInputFiles({ name: '苹果公司季度研究.md', mimeType: 'text/markdown', buffer: Buffer.from('# Uploaded after waiting\n\n- First item\n- **Bold item**\n\n| Name | Value |\n| --- | --- |\n| Example | 42 |\n\n```js\nconst result = 42;\n```') });
     await pendingUpload.started;
     await assertMutationLocked();
     pendingUpload.release();
     await page.getByText('报告已上传。', { exact: true }).waitFor();
+    assert.equal(await page.locator('#report-title').innerText(), '苹果公司季度研究');
     assert.match(await page.locator('#report-body').innerText(), /Uploaded after waiting/);
   } finally { pendingUpload.release(); await pendingUpload.dispose(); }
   await page.locator('#report-body ul li').first().waitFor();
@@ -179,6 +193,15 @@ try {
   assert.equal(await page.locator('#report-body strong').innerText(), 'Bold item');
   assert.equal(await page.locator('#report-body table tbody td').last().innerText(), '42');
   assert.match(await page.locator('#report-body pre code').innerText(), /const result = 42;/);
+  const loseDelete = route => route.request().method() === 'DELETE'
+    ? route.fulfill({ status: 502, contentType: 'text/html', body: 'Bad gateway' })
+    : route.continue();
+  await page.route('**/api/reports/*', loseDelete);
+  try {
+    await page.getByRole('button', { name: '删除报告', exact: true }).click();
+    await page.getByRole('alertdialog').getByRole('button', { name: '删除', exact: true }).click();
+    await page.getByText('暂时未能确认是否已删除。请先查看列表确认，再决定是否重试。', { exact: true }).waitFor();
+  } finally { await page.unroute('**/api/reports/*', loseDelete); }
   let deleteRequests=0;
   const countDelete=request=>{if(request.method()==='DELETE')deleteRequests++};
   page.on('request',countDelete);
@@ -204,9 +227,14 @@ try {
   // Make a reusable format using only the visible business controls.
   await page.getByRole('button', { name: '使用已有格式', exact: true }).click();
   await page.getByRole('button', { name: '新建格式', exact: true }).click();
+  await page.getByLabel('名称', { exact: true }).fill('研究格式');
+  await page.getByRole('textbox', { name: '报告正文', exact: true }).fill('# 本周进展\n');
+  await page.getByRole('button', { name: '保存', exact: true }).click();
+  await page.getByText('已有同名格式，请换一个名称后保存。', { exact: true }).waitFor();
+  assert.equal(await page.locator('#content').inputValue(), '# 本周进展\n');
+  assert.equal(await page.locator('#mode').isDisabled(), false);
   await page.getByLabel('名称', { exact: true }).fill('每周工作总结');
   assert.equal(await page.getByLabel('搜索全部报告或格式').inputValue(), '');
-  await page.getByRole('textbox', { name: '报告正文', exact: true }).fill('# 本周进展\n');
   await assertRefreshKeepsWork('#content', '# 本周进展\n');
   await page.getByLabel('新填写项的名称', { exact: true }).fill('本周完成的工作');
   await page.getByRole('button', { name: '添加到正文', exact: true }).click();
@@ -226,6 +254,12 @@ try {
   assert.equal(await page.getByLabel('本周完成的工作（必填）').inputValue(), '完成体验走查');
   await page.getByRole('button', { name: '保存', exact: true }).click();
   await page.getByText('已保存。', { exact: true }).waitFor();
+  const failPreview = route => route.fulfill({ status: 502, contentType: 'text/html', body: 'Bad gateway' });
+  await page.route('**/api/templates/compile', failPreview);
+  try {
+    await page.getByRole('button', { name: '预览报告', exact: true }).click();
+    await page.getByText('报告工作区暂时无法读取。请稍后重试。', { exact: true }).waitFor();
+  } finally { await page.unroute('**/api/templates/compile', failPreview); }
   await page.getByRole('button', { name: '预览报告', exact: true }).click();
   await page.waitForFunction(() => !document.getElementById('generate').disabled);
   assert.match(await page.locator('#preview').innerText(), /完成体验走查/);
@@ -236,5 +270,5 @@ try {
   await page.locator('#message.error').waitFor();
   assert.equal(await page.locator('#reading').isVisible(), false);
   assert.deepEqual(errors, []);
-  console.log(JSON.stringify({ status: 'passed', deepLink, screenshots: artifactDir, checks: ['ordinary form', 'optional field', 'preview/generation', 'draft roundtrip', 'deep link reload', 'download', 'history page 2', '404', 'four viewport widths', 'delayed save/generate/upload/delete', 'save failure unlock', 'shared Markdown lists/tables/bold/code', 'delete cancel/confirm', 'theme preference reload'] }));
+  console.log(JSON.stringify({ status: 'passed', deepLink, screenshots: artifactDir, checks: ['ordinary form', 'optional field', 'preview/generation', 'draft roundtrip', 'deep link reload', 'download', 'history page 2', '404', 'four viewport widths', 'delayed save/generate/upload/delete', 'save failure unlock', 'duplicate format name', 'preview failure', 'non-ASCII upload name', 'oversized upload', 'same-file upload retry', 'unconfirmed delete', 'shared Markdown lists/tables/bold/code', 'delete cancel/confirm', 'theme preference reload'] }));
 } finally { await browser.close(); }

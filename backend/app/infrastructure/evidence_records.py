@@ -1,7 +1,9 @@
 """Append-safe execution evidence projection with immutable call ownership."""
 
 from copy import deepcopy
+from datetime import UTC, datetime
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.domain.execution import ApplicationError, ExecutionEvidence
@@ -96,6 +98,64 @@ class EvidenceStore:
             for item in evidence:
                 save_evidence(session, item, self.artifacts)
                 session.flush()
+
+    def close_unconfirmed_calls(self, invocation_id: str) -> None:
+        """Close the calls an ended Agent invocation left unfinished.
+
+        Recovery closes such evidence when Temporal redelivers the call; once the invocation
+        ended, nothing will, so its model and tool calls and their network attempts would
+        otherwise stay open. Started calls become unconfirmed interruptions; a tool call still
+        pending never began a network attempt, so nothing was sent and it is cancelled.
+        """
+        with self.session_factory() as session, session.begin():
+            calls = session.scalars(
+                select(EvidenceRow.id).where(
+                    EvidenceRow.parent_id == invocation_id,
+                    EvidenceRow.payload["kind"].as_string().in_(("model", "tool")),
+                )
+            ).all()
+            attempts = session.scalars(
+                select(EvidenceRow.id).where(
+                    EvidenceRow.parent_id.in_(calls),
+                    EvidenceRow.payload["kind"].as_string() == "attempt",
+                )
+            ).all()
+            identities = sorted([*calls, *attempts])
+            for identity in identities:
+                lock_identity(session, "evidence:" + identity)
+            now = datetime.now(UTC)
+            for identity in identities:
+                row = session.get(EvidenceRow, identity)
+                assert row is not None
+                evidence = ExecutionEvidence.model_validate(deepcopy(row.payload))
+                if evidence.status == "pending":
+                    save_evidence(
+                        session,
+                        evidence.model_copy(
+                            update={
+                                "status": "cancelled",
+                                "error_code": "cancelled",
+                                "finished_at": now,
+                            }
+                        ),
+                        self.artifacts,
+                    )
+                    continue
+                if evidence.status not in {"running", "unknown"} or (
+                    evidence.status == "unknown" and evidence.finished_at is not None
+                ):
+                    continue
+                save_evidence(
+                    session,
+                    evidence.model_copy(
+                        update={
+                            "status": "unknown",
+                            "error_code": evidence.error_code or "worker_interrupted",
+                            "finished_at": now,
+                        }
+                    ),
+                    self.artifacts,
+                )
 
     def get_evidence(self, evidence_id: str) -> ExecutionEvidence | None:
         with self.session_factory() as session:

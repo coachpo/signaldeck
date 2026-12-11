@@ -8,7 +8,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from bootstrap_plugins import request
+from bootstrap_plugins import failure, request
 
 
 def merge_mounts(previous, current):
@@ -56,25 +56,32 @@ def main():
                 try:
                     release = request(plugin["descriptorUrl"])
                     break
-                except (OSError, ValueError):
+                except (OSError, ValueError) as exc:
+                    reason = failure(exc)
                     if attempt < 9:
                         time.sleep(1)
             else:
                 print(
                     "Plugin unavailable; retained mounts preserved: "
-                    + plugin["profile"]
+                    + f"{plugin['profile']} ({reason})"
                 )
                 continue
             (releases / (plugin["profile"] + ".json")).write_text(json.dumps(release))
-        subprocess.run(
+        prepared = subprocess.run(
             [
                 sys.executable,
                 str(Path(__file__).with_name("prepare_plugin_mounts.py")),
                 str(releases),
             ],
-            check=True,
             capture_output=True,
+            text=True,
         )
+        if prepared.returncode:
+            # The last line names the misconfiguration, such as a missing page URL.
+            lines = prepared.stderr.strip().splitlines()
+            raise SystemExit(
+                "Plugin mounts not prepared: " + (lines[-1] if lines else "unknown error")
+            )
         current = json.loads((Path(temporary) / "plugin-mounts.json").read_text())
         result = merge_mounts(previous, current)
         updated = Path(temporary) / "merged.json"

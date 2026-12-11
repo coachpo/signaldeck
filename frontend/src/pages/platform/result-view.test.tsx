@@ -477,6 +477,14 @@ describe("ordinary results", () => {
 });
 
 
+it("shows the planned time of a scheduled result in local time", async () => {
+  const scheduledAt = "2026-09-08T09:00:00Z";
+  vi.stubGlobal("fetch", fetcher({ origin: { kind: "schedule", scheduleId: "s1", triggerId: "t1", scheduledAt } }));
+  mount();
+  expect(await screen.findByText(`计划时间：${new Date(scheduledAt).toLocaleString()}`)).toBeVisible();
+  expect(screen.queryByText(new RegExp(scheduledAt))).not.toBeInTheDocument();
+});
+
 it("keeps cancelled work distinct from failure and describes input reuse", async () => {
   vi.stubGlobal("fetch", fetcher({ status: "cancelled", origin: { kind: "reuse" }, cancelRequestedAt: "2026-09-08T01:01:00Z", errorCode: "run_cancelled", contentStatus: "unknown" }));
   mount();

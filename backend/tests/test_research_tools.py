@@ -19,6 +19,7 @@ from tests.test_research_discussion import report_arguments
 for directory in ("runtime", "finance"):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "plugins" / directory))
 
+from finance_plugin.config import FinanceSettings  # noqa: E402
 from finance_plugin.main import create_app  # noqa: E402
 from finance_plugin.providers.quote_provider import DeterministicQuoteProvider  # noqa: E402
 
@@ -189,13 +190,26 @@ def test_monitor_report_requires_exact_run_snapshot_and_exposes_read_only_bindin
 
 
 def test_market_evidence_cannot_bypass_symbol_grants(database_url):
-    app = create_app(database_url, DeterministicQuoteProvider())
+    app = create_app(
+        database_url,
+        DeterministicQuoteProvider(),
+        settings=FinanceSettings(quote_provider_backend="deterministic"),
+    )
     with pytest.raises(ValueError, match="symbol_not_granted"):
         app.state.execute(
             "signaldeck/finance/research_market_evidence",
             {"symbol": "NVDA", "asOfDate": "2026-03-08"},
             identity(),
         )
+    typed = identity()
+    typed["resourceBindings"]["finance-market-data"]["allowedSymbols"] = [" msft "]
+    collected = app.state.execute(
+        "signaldeck/finance/research_market_evidence",
+        {"symbol": "MSFT", "asOfDate": "2026-03-08"},
+        typed,
+    )
+    assert collected["evidence"]
+    assert {item["symbol"] for item in collected["evidence"]} == {"MSFT"}
     frozen = app.state.execute(
         "signaldeck/finance/research_scope_freeze",
         {"symbol": "MSFT", "asOfDate": "2026-03-08"},

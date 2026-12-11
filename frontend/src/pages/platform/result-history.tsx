@@ -1,6 +1,7 @@
+import { useEffect, useRef, useState } from "react";
 import { ChoiceField } from "@/components/shared/form-field";
 import { HistoryResultMarks } from "./result-metadata";
-import { Link, useSearchParams } from "react-router";
+import { Link, useLocation, useNavigation, useSearchParams } from "react-router";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { InventoryPageShell } from "@/components/shared/inventory-page-shell";
@@ -29,11 +30,68 @@ export function ResultHistoryPage() {
   const packages = usePackages();
   const tasks = availableTasks(packages.data?.items ?? []);
   const [search, setSearch] = useSearchParams();
+  const location = useLocation();
+  const navigation = useNavigation();
   const invalidateHistory = useInvalidateResultHistory();
   const query = new URLSearchParams(search);
   query.set("limit", "25");
-  const runs = useResultHistory(query.toString());
+  const runs = useResultHistory(query.toString(), { keepPrevious: true });
   const offset = Math.max(0, Number(search.get("offset")) || 0);
+  const urlQuery = search.get("q") ?? "";
+  // Typed text is searched once typing and input method composition pause, replacing the
+  // history entry, so each search makes one request. Any other navigation shows the URL's
+  // text; arriving at this page's own search keeps what was typed while it was applied.
+  const [typed, setTyped] = useState<{ text: string; composing: boolean; key: string; committing: string | null }>({
+    text: urlQuery,
+    composing: false,
+    key: location.key,
+    committing: null,
+  });
+  if (typed.key !== location.key) {
+    setTyped({
+      ...typed,
+      text: urlQuery === typed.committing ? typed.text : urlQuery,
+      key: location.key,
+      committing: null,
+    });
+  }
+  // A navigation still loading (such as a page opened from here) would be dropped by the search.
+  const typedSearch =
+    typed.composing || navigation.state !== "idle" || typed.text === urlQuery || typed.text === typed.committing
+      ? null
+      : typed.text;
+  const pendingSearch = useRef<number | undefined>(undefined);
+  useEffect(() => {
+    if (typedSearch === null) return;
+    const timer = window.setTimeout(() => {
+      setTyped((current) => ({ ...current, committing: typedSearch }));
+      setSearch(
+        (current) => {
+          const next = new URLSearchParams(current);
+          if (typedSearch) next.set("q", typedSearch);
+          else next.delete("q");
+          next.delete("offset");
+          next.delete("snapshotAt");
+          return next;
+        },
+        { replace: true },
+      );
+    }, 300);
+    pendingSearch.current = timer;
+    return () => window.clearTimeout(timer);
+  }, [typedSearch, setSearch]);
+  // Filters, paging and refreshing take along text typed since the last search and cancel its
+  // delayed search, which would otherwise replay the parameters it was typed against.
+  function withTypedSearch(next: URLSearchParams) {
+    window.clearTimeout(pendingSearch.current);
+    if (!typed.composing && typed.text !== urlQuery) {
+      if (typed.text) next.set("q", typed.text);
+      else next.delete("q");
+      next.delete("offset");
+      next.delete("snapshotAt");
+    }
+    return next;
+  }
   function change(key: string, value: string) {
     const next = new URLSearchParams(search);
     if (value) next.set(key, value);
@@ -43,11 +101,11 @@ export function ResultHistoryPage() {
       next.delete("snapshotAt");
     } else if (runs.data?.snapshotAt)
       next.set("snapshotAt", runs.data.snapshotAt);
-    setSearch(next);
+    setSearch(withTypedSearch(next));
   }
   async function refresh() {
     if (search.has("offset") || search.has("snapshotAt")) {
-      const next = new URLSearchParams(search);
+      const next = withTypedSearch(new URLSearchParams(search));
       next.delete("offset");
       next.delete("snapshotAt");
       const refreshedQuery = new URLSearchParams(next);
@@ -88,8 +146,9 @@ export function ResultHistoryPage() {
           id: "result-search",
           label: "搜索全部历史",
           placeholder: "搜索标题或任务",
-          value: search.get("q") ?? "",
-          onChange: (value) => change("q", value),
+          value: typed.text,
+          onChange: (text) => setTyped((current) => ({ ...current, text })),
+          onCompositionChange: (composing) => setTyped((current) => ({ ...current, composing })),
         }}
         filters={
           <>
@@ -108,7 +167,7 @@ export function ResultHistoryPage() {
                 else next.delete("packageKey");
                 if (workflow) next.set("workflowKey", workflow);
                 else next.delete("workflowKey");
-                setSearch(next);
+                setSearch(withTypedSearch(next));
               }}
               options={[{ value: "/", label: "所有任务" }, ...tasks.map((task) => ({ value: `${task.packageKey}/${task.workflowKey}`, label: task.title }))]}
             />
@@ -139,20 +198,28 @@ export function ResultHistoryPage() {
           </>
         }
         resultSummary={
-          runs.data ? `共 ${runs.data.total} 条记录` : "正在查询全部历史"
+          <span role="status">
+            {runs.data && !runs.isPlaceholderData ? `共 ${runs.data.total} 条记录` : "正在查询全部历史"}
+          </span>
         }
         actions={
-          <Button variant="ghost" onClick={() => setSearch({})}>
+          <Button
+            variant="ghost"
+            onClick={() => {
+              window.clearTimeout(pendingSearch.current);
+              setSearch({});
+            }}
+          >
             清除筛选
           </Button>
         }
       />
       <RequestError error={runs.error} retry={() => void runs.refetch()} />
-      {runs.isPending ? (
+      {runs.isPending || (runs.isPlaceholderData && !runs.data.items.length) ? (
         <InventoryStatePanel title="正在加载结果…" />
       ) : runs.data?.items.length ? (
         <ResourceTableFrame>
-          <Table>
+          <Table aria-busy={runs.isPlaceholderData} className={runs.isPlaceholderData ? "opacity-60" : undefined}>
             <TableHeader>
               <TableRow>
                 <TableHead>标题</TableHead>

@@ -9,6 +9,7 @@ from typing import Any
 from temporalio import activity, workflow
 from temporalio.client import WorkflowFailureError
 from temporalio.common import RetryPolicy
+from temporalio.exceptions import ActivityError
 from temporalio.exceptions import ApplicationError as TemporalApplicationError
 
 with workflow.unsafe.imports_passed_through():
@@ -40,33 +41,55 @@ class ScheduleFireWorkflow:
         trigger_id = canonical_digest(
             {"scheduleId": command["scheduleId"], "identityTime": scheduled_at.isoformat()}
         )
-        launch = await workflow.execute_activity(
-            "launch_schedule_fire",
-            {
-                **command,
-                "triggerId": trigger_id,
-                "scheduledAt": scheduled_at.isoformat(),
-                "engineWorkflowId": info.workflow_id,
-                "engineRunId": info.first_execution_run_id,
-            },
-            start_to_close_timeout=timedelta(seconds=30),
-            schedule_to_close_timeout=timedelta(minutes=5),
-            retry_policy=RetryPolicy(
-                initial_interval=timedelta(seconds=1), maximum_interval=timedelta(seconds=10)
-            ),
+        fire = {
+            "triggerId": trigger_id,
+            "scheduleId": command["scheduleId"],
+            "scheduledAt": scheduled_at.isoformat(),
+            "engineWorkflowId": info.workflow_id,
+            "engineRunId": info.first_execution_run_id,
+        }
+        retry = RetryPolicy(
+            initial_interval=timedelta(seconds=1), maximum_interval=timedelta(seconds=10)
         )
-        deadline = datetime.fromisoformat(launch["deadline"].replace("Z", "+00:00"))
-        remaining = max((deadline - workflow.now()).total_seconds(), 0)
-        await workflow.execute_activity(
-            "wait_scheduled_run",
-            launch["runId"],
-            start_to_close_timeout=timedelta(seconds=remaining + 120),
-            heartbeat_timeout=timedelta(seconds=15),
-            retry_policy=RetryPolicy(
-                initial_interval=timedelta(seconds=1), maximum_interval=timedelta(seconds=10)
-            ),
-            cancellation_type=workflow.ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
-        )
+        try:
+            # A launch attempt cannot observe a cancel, so the fire waits for its outcome; a
+            # Run it committed is then found by its launch identity and stopped below. An
+            # attempt that outlives its timeout stops its own Run instead (_launch_fire).
+            launch = await workflow.execute_activity(
+                "launch_schedule_fire",
+                {**command, **fire},
+                start_to_close_timeout=timedelta(seconds=30),
+                schedule_to_close_timeout=timedelta(minutes=5),
+                retry_policy=retry,
+                cancellation_type=workflow.ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
+            )
+            if workflow.cancellation_reason() is not None:
+                raise asyncio.CancelledError()
+            deadline = datetime.fromisoformat(launch["deadline"].replace("Z", "+00:00"))
+            remaining = max((deadline - workflow.now()).total_seconds(), 0)
+            await workflow.execute_activity(
+                "wait_scheduled_run",
+                launch["runId"],
+                start_to_close_timeout=timedelta(seconds=remaining + 120),
+                heartbeat_timeout=timedelta(seconds=15),
+                retry_policy=retry,
+                cancellation_type=workflow.ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
+            )
+        except (asyncio.CancelledError, ActivityError):
+            # A cancelled fire asks its activity in flight to stop, and Temporal then retries
+            # it no more, so every outcome of that activity (cancelled, timed out with its
+            # worker, failed) ends here. The fire no longer counts its Run for overlap, so it
+            # stops the Run too.
+            if workflow.cancellation_reason() is None:
+                raise
+            await workflow.execute_activity(
+                "cancel_scheduled_run",
+                fire,
+                start_to_close_timeout=timedelta(minutes=5),
+                heartbeat_timeout=timedelta(seconds=15),
+                retry_policy=retry,
+            )
+            raise asyncio.CancelledError() from None
         return {"runId": launch["runId"], "triggerId": trigger_id}
 
 
@@ -83,12 +106,16 @@ class TemporalScheduleActivities:
 
     @activity.defn(name="launch_schedule_fire")
     async def launch_fire(self, command: dict[str, Any]) -> dict[str, str]:
+        # Launch validation and storage block; other activities on this worker keep
+        # heartbeating on the event loop meanwhile.
         try:
-            return self._launch_fire(command)
+            return await asyncio.to_thread(self._launch_fire, command)
         except (ApplicationError, DomainValidationError, ValidationError) as exc:
             code = exc.code if isinstance(exc, ApplicationError) else "schedule_definition_invalid"
             try:
-                self.schedules.fires.launch_failed(command["triggerId"], code)
+                await asyncio.to_thread(
+                    self.schedules.fires.launch_failed, command["triggerId"], code
+                )
             except Exception:
                 raise TemporalApplicationError(
                     "Fire evidence storage is unavailable", type="schedule_evidence_unavailable"
@@ -101,23 +128,33 @@ class TemporalScheduleActivities:
                 "Schedule launch storage is unavailable", type="schedule_launch_unavailable"
             ) from None
 
-    def _launch_fire(self, command: dict[str, Any]) -> dict[str, str]:
-        launch_id = "schedule-fire:" + command["triggerId"]
-        scheduled_at = datetime.fromisoformat(command["scheduledAt"])
-        requested_at = self.schedules.requested_time(command["scheduleId"], scheduled_at)
-        self.schedules.fires.record(
+    def _record(self, fire: dict[str, Any]) -> tuple[datetime, str]:
+        """Record the fire under its identity; return its requested time and current status."""
+        scheduled_at = datetime.fromisoformat(fire["scheduledAt"])
+        requested_at = self.schedules.requested_time(fire["scheduleId"], scheduled_at)
+        status = self.schedules.fires.record(
             ScheduleFireRecord(
-                trigger_id=command["triggerId"],
-                schedule_id=command["scheduleId"],
+                trigger_id=fire["triggerId"],
+                schedule_id=fire["scheduleId"],
                 scheduled_at=requested_at or scheduled_at,
-                engine_workflow_id=command["engineWorkflowId"],
-                engine_run_id=command["engineRunId"],
+                engine_workflow_id=fire["engineWorkflowId"],
+                engine_run_id=fire["engineRunId"],
                 status="pending",
                 updated_at=datetime.now(UTC),
             )
         )
+        return requested_at or scheduled_at, status
+
+    def _launch_fire(self, command: dict[str, Any]) -> dict[str, str]:
+        launch_id = "schedule-fire:" + command["triggerId"]
+        scheduled_at, status = self._record(command)
         existing = self.store.get_run_by_launch_id(launch_id)
         if existing is None:
+            if status == "launch_failed":
+                # An attempt that outlived its timeout finds its cancelled fire already ended.
+                raise ApplicationError(
+                    "fire_result_conflict", "Fire already failed launch", status=409
+                )
             definition = command["definition"]
             summary = self.launch_service.launch(
                 definition["packageKey"],
@@ -131,13 +168,20 @@ class TemporalScheduleActivities:
                     kind="schedule",
                     schedule_id=command["scheduleId"],
                     trigger_id=command["triggerId"],
-                    scheduled_at=requested_at or scheduled_at,
+                    scheduled_at=scheduled_at,
                 ),
             )
             existing = self.store.get_run(summary.id)
         if existing is None:
             raise ApplicationError("run_not_found", "Run snapshot is unavailable", status=404)
-        self.schedules.fires.launched(command["triggerId"], existing.id)
+        try:
+            self.schedules.fires.launched(command["triggerId"], existing.id)
+        except ApplicationError as exc:
+            if exc.code == "fire_result_conflict":
+                # This attempt outlived its timeout and the fire already ended without a Run;
+                # nothing tracks the Run it just committed, so it must not keep running.
+                self.store.request_cancel(existing.id)
+            raise
         return {"runId": existing.id, "deadline": existing.spec.deadline.isoformat()}
 
     @activity.defn(name="wait_scheduled_run")
@@ -151,19 +195,60 @@ class TemporalScheduleActivities:
                 "Scheduled Run is temporarily unavailable", type="scheduled_run_unavailable"
             ) from None
 
-    async def _wait_run(self, run_id: str) -> None:
-        run = self.store.get_run(run_id)
-        if run is None:
-            raise TemporalApplicationError(
-                "Run snapshot is unavailable", type="run_not_found", non_retryable=True
-            )
+    @activity.defn(name="cancel_scheduled_run")
+    async def cancel_run(self, fire: dict[str, Any]) -> None:
         try:
-            await CommandDispatcher(self.store, self.engine).dispatch_start(run_id)
-        except AdmissionRejected as exc:
-            self.schedules.fires.finished(run_id, "failed", exc.code)
+            await self._cancel_run(fire)
+        except (asyncio.CancelledError, TemporalApplicationError):
+            raise
+        except Exception:
             raise TemporalApplicationError(
-                "Scheduled Run was not admitted", type=exc.code, non_retryable=True
+                "Scheduled Run is temporarily unavailable", type="scheduled_run_unavailable"
             ) from None
+
+    async def _cancel_run(self, fire: dict[str, Any]) -> None:
+        trigger_id = fire["triggerId"]
+        run_id = await asyncio.to_thread(self.schedules.fires.launched_run, trigger_id)
+        if run_id is None:
+            # A launch attempt that outlived its timeout may still record the fire and commit a
+            # Run. Recording and ending the fire here first means that attempt finds it ended
+            # and launches nothing, or stops the Run it committed meanwhile (_launch_fire).
+            await asyncio.to_thread(self._record, fire)
+            if await asyncio.to_thread(
+                self.schedules.fires.project_launch_failure, trigger_id, "schedule_launch_cancelled"
+            ):
+                return
+            run_id = await asyncio.to_thread(self.schedules.fires.launched_run, trigger_id)
+            if run_id is None:
+                # Its launch already failed and was recorded.
+                return
+        # The same durable request as an operator's cancel; retries repeat it harmlessly.
+        await asyncio.to_thread(self.store.request_cancel, run_id)
+        try:
+            await asyncio.to_thread(self.schedules.fires.launched, trigger_id, run_id)
+        except ApplicationError as exc:
+            if exc.code != "fire_result_conflict":
+                raise
+            # The fire already ended without this late Run, so no fire outcome is left to
+            # record; the dispatcher delivers the Run's start and its cancel.
+            return
+        dispatcher = CommandDispatcher(self.store, self.engine)
+        try:
+            # A Run whose start is still pending is started and then stopped like any other
+            # queued Run; a rejected start leaves no engine execution to watch.
+            await dispatcher.dispatch_start(run_id)
+        except AdmissionRejected as exc:
+            await asyncio.to_thread(self.schedules.fires.finished, run_id, "failed", exc.code)
+            return
+        try:
+            await dispatcher.dispatch_cancel(run_id)
+        except Exception:
+            # The dispatcher keeps delivering the committed cancel command.
+            pass
+        await self._watch(run_id)
+
+    async def _watch(self, run_id: str) -> bool:
+        """Record the fire's outcome once its Run ends; False if the engine stopped the Run."""
 
         async def heartbeat() -> None:
             while True:
@@ -173,24 +258,35 @@ class TemporalScheduleActivities:
         heartbeat_task = asyncio.create_task(heartbeat())
         try:
             result = await self.engine.result(run_id)
-            self._finished(run_id, result)
-        except asyncio.CancelledError:
-            if not activity.is_worker_shutdown():
-                await self.engine.cancel(run_id)
-                try:
-                    result = await self.engine.result(run_id)
-                    self._finished(run_id, result)
-                except WorkflowFailureError:
-                    await self._failed(run_id)
-            raise
+            await asyncio.to_thread(self._finished, run_id, result)
+            return True
         except WorkflowFailureError:
             await self._failed(run_id)
-            raise TemporalApplicationError(
-                "Scheduled Run did not succeed", type="scheduled_run_failed", non_retryable=True
-            ) from None
+            return False
         finally:
             heartbeat_task.cancel()
             await asyncio.gather(heartbeat_task, return_exceptions=True)
+
+    async def _wait_run(self, run_id: str) -> None:
+        run = await asyncio.to_thread(self.store.get_run, run_id)
+        if run is None:
+            raise TemporalApplicationError(
+                "Run snapshot is unavailable", type="run_not_found", non_retryable=True
+            )
+        try:
+            await CommandDispatcher(self.store, self.engine).dispatch_start(run_id)
+        except AdmissionRejected as exc:
+            await asyncio.to_thread(self.schedules.fires.finished, run_id, "failed", exc.code)
+            raise TemporalApplicationError(
+                "Scheduled Run was not admitted", type=exc.code, non_retryable=True
+            ) from None
+
+        # Whatever ends a wait attempt (lease loss, pause, reset, worker shutdown or the fire's
+        # own cancel) leaves the Run alone; the workflow decides whether to stop it.
+        if not await self._watch(run_id):
+            raise TemporalApplicationError(
+                "Scheduled Run did not succeed", type="scheduled_run_failed", non_retryable=True
+            )
 
     def _finished(self, run_id: str, result: Any) -> None:
         if not isinstance(result, dict) or result.get("status") not in {
@@ -209,4 +305,4 @@ class TemporalScheduleActivities:
             raise TemporalApplicationError(
                 "Engine terminal fact is unavailable", type="engine_observation_unavailable"
             )
-        self.schedules.fires.finished(run_id, fact.status, fact.error_code)
+        await asyncio.to_thread(self.schedules.fires.finished, run_id, fact.status, fact.error_code)

@@ -3,7 +3,6 @@
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
-from plugin_runtime.formatting import normalize_symbol
 from plugin_runtime.serialization import model_wire_schema, project
 from plugin_runtime.server import tool
 
@@ -21,6 +20,7 @@ from .price_series import PriceSeries, complete_sessions, dividend_adjusted, sum
 from .providers.market_data_snapshots import MarketDataOhlcvSeries
 from .research_report_validation import NY, day_end
 from .services.market_data_service import MarketDataService
+from .symbol_grants import granted_symbols
 
 TOOL_NAME = "price_events_lookup"
 TOOL_ID = "signaldeck/finance/" + TOOL_NAME
@@ -73,7 +73,7 @@ def execute(
     now: datetime | None = None,
 ) -> dict:
     payload = PriceEventsLookupInput.model_validate(arguments)
-    granted = _granted_symbols(invocation)
+    granted = granted_symbols(invocation)
     symbols = payload.symbols or _watchlist(granted)
     benchmark = payload.benchmark
     requested = list(dict.fromkeys([*symbols, *([benchmark] if benchmark else [])]))
@@ -173,16 +173,6 @@ def _scan(
         event_count=len(events),
         events=events[:EVENT_LIMIT],
     )
-
-
-def _granted_symbols(invocation: dict) -> list[str]:
-    binding = invocation.get("resourceBindings", {}).get("finance-market-data", {})
-    allowed = binding.get("allowedSymbols")
-    if "finance-market-data" not in invocation.get("resourceGrants", []) or not isinstance(
-        allowed, list
-    ):
-        raise ValueError("finance_resource_not_granted")
-    return [symbol for symbol in dict.fromkeys(map(normalize_symbol, allowed)) if symbol]
 
 
 def _watchlist(granted: list[str]) -> list[str]:

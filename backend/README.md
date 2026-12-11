@@ -22,7 +22,7 @@ Run 在 worker 执行第一个 activity `prepare_run` 时才投影为 `running`�
 
 ## 计划接口
 
-- 创建与 PATCH 都提交完整定义（[`ScheduleDefinition`](app/domain/schedules.py)，含 `executionOptions`）；PATCH 不是部分更新，省略的可选字段恢复默认值。
+- 创建与 PATCH 都提交完整定义（[`ScheduleDefinition`](app/domain/schedules.py)，含 `executionOptions`）；PATCH 不是部分更新，省略的可选字段恢复默认值。PATCH 只修改已有且未删除的安排，对已删除（包括删除尚待同步）或不存在的安排返回 404 `schedule_not_found`。
 - `cron` 不能包含 `TZ=` 或换行，时区只用独立的 IANA `timeZone` 字段。
 - 只有任务、输入或 `executionOptions` 变化时才按当前包校验：只改名称、日历、重叠策略、补触发窗口或暂停状态的 PATCH，以及已提交 `requestId` 的创建重试，都不读取当前包，因此原任务删除后仍能修复、暂停或确认原安排。
 - 创建、修改、删除、触发和预览要求 API 进程能连接 `TEMPORAL_ADDRESS`，连接失败或超过 10 秒返回 503 `engine_unavailable`；读取不连接 Temporal。

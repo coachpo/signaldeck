@@ -15,6 +15,8 @@ import {
   updateSource,
 } from "@/lib/platform-authoring/package-source";
 import { PackageEditorPage } from "./packages";
+import { PackagesPage } from "./package-list";
+import { LaunchPage } from "./launch";
 import { DependencyGraph } from "./dependency-graph";
 import { ArtifactValue, EvidenceTree } from "./evidence";
 import { RunPage } from "./runs";
@@ -130,6 +132,108 @@ describe("frozen definition editing", () => {
     expect(await screen.findByRole("button", { name: "重试" })).toBeVisible();
     expect(screen.queryByLabelText("工作流集名称")).not.toBeInTheDocument();
     expect(screen.queryByText("Read unavailable")).not.toBeInTheDocument();
+  });
+});
+describe("new workflow import", () => {
+  it("asks before a new workflow file replaces the workflow it already belongs to", async () => {
+    const saves: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: string, options?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/validate-manifest"))
+        return response({ definition: packageFixture.definition, plans: packageFixture.plans, contentHash: "hash", diagnostics: [] });
+      if (url.endsWith("/workflow-packages") && options?.method === "POST") {
+        saves.push(url);
+        return response(packageFixture);
+      }
+      if (url.endsWith("/workflow-packages"))
+        return response({ items: [{ ...packageFixture, key: packageFixture.definition.metadata.key }] });
+      if (url.endsWith("/resources") || url.endsWith("/plugins")) return response({ items: [] });
+      return response(packageFixture);
+    }));
+    renderPage(<PackageEditorPage />, "/");
+    fireEvent.change(await screen.findByLabelText("选择导入文件"), {
+      target: { files: [new File([packageFixture.source], "example.yaml", { type: "application/yaml" })] },
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "替换当前草稿" }));
+    fireEvent.click(screen.getByRole("button", { name: "保存工作流" }));
+    expect(await screen.findByText(/对应已有的工作流「Example」/)).toBeVisible();
+    expect(saves).toEqual([]);
+    fireEvent.click(screen.getByRole("button", { name: "更新已有工作流" }));
+    await waitFor(() => expect(saves).toHaveLength(1));
+  });
+  function stubNewWorkflowSave(list: () => Response | Promise<Response>) {
+    const saves: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: string, options?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/validate-manifest"))
+        return response({ definition: packageFixture.definition, plans: packageFixture.plans, contentHash: "hash", diagnostics: [] });
+      if (url.endsWith("/workflow-packages") && options?.method === "POST") {
+        saves.push(url);
+        return response(packageFixture);
+      }
+      if (url.endsWith("/workflow-packages")) return list();
+      if (url.endsWith("/resources") || url.endsWith("/plugins")) return response({ items: [] });
+      return response(packageFixture);
+    }));
+    return saves;
+  }
+  async function importAndSave() {
+    renderPage(<PackageEditorPage />, "/");
+    fireEvent.change(await screen.findByLabelText("选择导入文件"), {
+      target: { files: [new File([packageFixture.source], "example.yaml", { type: "application/yaml" })] },
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "替换当前草稿" }));
+    fireEvent.click(screen.getByRole("button", { name: "保存工作流" }));
+  }
+  it("saves a new workflow only after the existing workflows have been read", async () => {
+    let listed = false;
+    const saves = stubNewWorkflowSave(() => listed
+      ? response({ items: [{ ...packageFixture, key: packageFixture.definition.metadata.key }] })
+      : new Response(JSON.stringify({ code: "unavailable", message: "List unavailable", details: [] }), { status: 503, headers: { "content-type": "application/json" } }));
+    await importAndSave();
+    const retry = await screen.findByRole("button", { name: "重试" });
+    expect(saves).toEqual([]);
+    expect(screen.queryByText(/对应已有的工作流/)).not.toBeInTheDocument();
+    listed = true;
+    fireEvent.click(retry);
+    expect(await screen.findByText(/对应已有的工作流「Example」/)).toBeVisible();
+    expect(saves).toEqual([]);
+    fireEvent.click(screen.getByRole("button", { name: "更新已有工作流" }));
+    await waitFor(() => expect(saves).toHaveLength(1));
+  });
+  it("keeps a new workflow locked and shows the save running while the existing workflows are read", async () => {
+    let reads = 0;
+    let open = () => {};
+    const gate = new Promise<void>((resolve) => { open = resolve; });
+    const saves = stubNewWorkflowSave(async () => {
+      if (reads++) await gate;
+      return response({ items: [] });
+    });
+    await importAndSave();
+    expect(await screen.findByRole("button", { name: "正在保存…" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "导入工作流" })).toBeDisabled();
+    expect(screen.getByLabelText("工作流集名称")).toBeDisabled();
+    expect(saves).toEqual([]);
+    open();
+    await waitFor(() => expect(saves).toHaveLength(1));
+  });
+});
+describe("workflow discovery", () => {
+  it("offers a retry instead of an empty workflow list when the list cannot be read", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ code: "unavailable", message: "List unavailable", details: [] }), { status: 503, headers: { "content-type": "application/json" } })));
+    renderPage(<PackagesPage />);
+    expect(await screen.findByRole("button", { name: "重试" })).toBeVisible();
+    expect(screen.queryByText("还没有工作流")).not.toBeInTheDocument();
+  });
+  it("names unnamed workflows by their keys when choosing a task to start", async () => {
+    const [workflow] = Object.values(packageFixture.definition.workflows);
+    const definition = { ...packageFixture.definition, workflows: { daily: { ...workflow, name: "" }, weekly: { ...workflow, name: "" } } };
+    vi.stubGlobal("fetch", vi.fn(async () => response({ ...packageFixture, definition })));
+    renderPage(<LaunchPage />, "/workflow-packages/example");
+    expect(await screen.findByRole("heading", { name: "daily" })).toBeVisible();
+    expect(screen.getByRole("heading", { name: "weekly" })).toBeVisible();
+    expect(screen.getByRole("link", { name: "填写daily" })).toHaveAttribute("href", "/tasks/new?packageKey=example&workflowKey=daily");
+    expect(screen.queryByText(/未命名/)).not.toBeInTheDocument();
   });
 });
 describe("execution inspection", () => {

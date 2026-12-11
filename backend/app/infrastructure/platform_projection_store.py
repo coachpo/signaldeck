@@ -55,18 +55,25 @@ class PlatformProjectionStore(EvidenceStore):
                     continue
                 payload = deepcopy(evidence.payload)
                 is_call = payload["kind"] in {"model", "tool", "attempt"}
-                payload["status"] = "unknown" if is_call else fact.interrupted_status
+                # A tool call records an attempt before any request, so one still pending sent
+                # nothing. Its operation stays pending: no later delivery can attempt a
+                # cancelled call.
+                never_sent = payload["kind"] == "tool" and payload["status"] == "pending"
+                if never_sent:
+                    payload["status"], payload["errorCode"] = "cancelled", "cancelled"
+                else:
+                    payload["status"] = "unknown" if is_call else fact.interrupted_status
+                    payload["errorCode"] = payload.get("errorCode") or (
+                        "engine_stopped_result_unconfirmed" if is_call else fact.error_code
+                    )
                 payload["finishedAt"] = payload.get("finishedAt") or fact.finished_at.isoformat()
-                payload["errorCode"] = payload.get("errorCode") or (
-                    "engine_stopped_result_unconfirmed" if is_call else fact.error_code
-                )
                 payload["metadata"] = {
                     **payload.get("metadata", {}),
                     "engineTerminalReason": fact.error_code,
                     "observedFromEngine": True,
                 }
                 evidence.payload = payload
-                if payload["kind"] == "tool":
+                if payload["kind"] == "tool" and not never_sent:
                     operation = session.get(OperationRow, identity)
                     if operation is not None and operation.payload["status"] != "succeeded":
                         updated = deepcopy(operation.payload)

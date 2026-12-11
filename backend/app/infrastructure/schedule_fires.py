@@ -30,19 +30,21 @@ class ScheduleFireStore:
     def __init__(self, sessions: sessionmaker[Session]) -> None:
         self.sessions = sessions
 
-    def record(self, fire: ScheduleFireRecord) -> None:
+    def record(self, fire: ScheduleFireRecord) -> str:
+        """Record the fire once and return its current status."""
         with self.sessions() as session, session.begin():
             lock_identity(session, "schedule-fire:" + fire.trigger_id)
             row = session.get(ScheduleFireRow, fire.trigger_id)
             if row is None:
                 session.add(ScheduleFireRow(**fire.model_dump()))
-                return
+                return fire.status
             # Keep the first execution link when the same logical fire is redelivered.
             for field in ("schedule_id", "scheduled_at", "engine_workflow_id"):
                 if getattr(row, field) != getattr(fire, field):
                     raise ApplicationError(
                         "fire_identity_conflict", "Fire identity differs", status=409
                     )
+            return row.status
 
     def launched_run(self, trigger_id: str) -> str | None:
         with self.sessions() as session:

@@ -8,7 +8,7 @@ Finance 独立拥有报告、格式和编译器。页面默认普通模式：历
 
 专家模式提供新建格式、正文编辑、业务字段与报告引用控件、草稿预览、上传 Markdown、普通报告编辑与删除。制作区位于试用区之前；先保存格式，再核对预览并生成新报告。Agent 报告始终不可修改和删除，API 保护与模式无关。切换模式只改变页面展示，按条目保留此页面内的编辑草稿与输入，既不保存也不生成报告；离开或刷新页面有未保存草稿、未生成的填写信息时浏览器提示。草稿和填写值只在页面内存中，不写入浏览器持久存储。
 
-保存、生成、上传和删除期间，工作区显示处理中并暂时禁用编辑、模式及条目切换；操作结束后恢复。保存失败时保留草稿，供修正后重试；无法确认写入结果时，页面保留草稿并要求先查看列表确认是否已保存，再决定是否重试。
+保存、生成、上传和删除期间，工作区显示处理中并暂时禁用编辑、模式及条目切换；操作结束后恢复。保存失败时保留草稿，供修正后重试；无法确认写入结果时，页面保留草稿并要求先查看列表确认是否已保存或删除，再决定是否重试。
 
 ## 业务字段与引用
 
@@ -20,14 +20,15 @@ Finance 独立拥有报告、格式和编译器。页面默认普通模式：历
 
 ## 验证
 
-在仓库根目录运行，需要已安装的 backend 测试依赖和 frontend Playwright Chromium：
+在仓库根目录运行，需要已安装的 backend 测试依赖、frontend 锁定依赖和 Playwright Chromium：
 
 ```sh
-node plugins/finance/tests/authoring.mjs
+(cd backend && uv run pytest tests/test_finance_page.py tests/test_finance_api.py tests/test_independent_plugins.py -q)
 TEST_DATABASE_URL=postgresql+psycopg://signaldeck:signaldeck@127.0.0.1:<port>/postgres \
   PYTHONPATH=plugins/finance:plugins/runtime \
-  backend/.venv/bin/python -m pytest plugins/finance/tests/test_finance_ux.py -q -s
-(cd backend && uv run pytest tests/test_finance_api.py tests/test_independent_plugins.py -q)
+  backend/.venv/bin/python -m pytest plugins/finance/tests/test_finance_ux.py -q
 ```
 
-`TEST_DATABASE_URL` 指向账户可创建和删除数据库的 PostgreSQL，例如 backend 测试容器 `signaldeck-target-test-postgres-volume` 的映射端口（`docker port signaldeck-target-test-postgres-volume 5432/tcp`），数据库设置见[贡献指南](../../CONTRIBUTING.md#测试数据库与-e2e-环境)。未设置时，Finance 测试读取 backend 测试 fixture 所用容器的映射端口：默认 `signaldeck-target-test-postgres-volume`，设置 `SIGNALDECK_TEST_POSTGRES_DIR` 时为 `signaldeck-target-test-postgres`；它不会自行启动容器。测试创建 UUID 命名的数据库，结束时只删除该库。浏览器测试启动 Finance 前自动构建共享 UI（需 frontend 已安装锁定依赖），检查 375/768/1024/1440px 并把截图写入 Git 忽略的目录；API 测试不需要浏览器产物。CI 不运行 `plugins/finance/tests/`。
+backend 的 `tests/test_finance_page.py` 运行 `plugins/finance/tests/authoring.mjs`，再在 backend 测试数据库上启动 Finance，用 `plugins/finance/tests/browser.mjs` 走完页面流程：启动前构建共享 UI，检查 375/768/1024/1440px 并把截图写入 Git 忽略的目录。它随 backend 测试在 CI 中运行；CI 不运行 `test_finance_ux.py`。
+
+`test_finance_ux.py` 的 `TEST_DATABASE_URL` 指向账户可创建和删除数据库的 PostgreSQL，例如 backend 测试容器 `signaldeck-target-test-postgres-volume` 的映射端口（`docker port signaldeck-target-test-postgres-volume 5432/tcp`），数据库设置见[贡献指南](../../CONTRIBUTING.md#测试数据库与-e2e-环境)。未设置时，它读取 backend 测试 fixture 所用容器的映射端口：默认 `signaldeck-target-test-postgres-volume`，设置 `SIGNALDECK_TEST_POSTGRES_DIR` 时为 `signaldeck-target-test-postgres`；它不会自行启动容器。测试创建 UUID 命名的数据库，结束时只删除该库，不需要浏览器产物。

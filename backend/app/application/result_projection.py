@@ -4,7 +4,7 @@ from typing import Any, Literal
 from urllib.parse import urlencode, urljoin
 
 from app.application.effect_projection import unknown_evidence
-from app.application.model_failure_projection import project_model_failure
+from app.application.model_failure_projection import project_run_failure
 from app.domain.definitions import DeterministicStrategy, PackageDefinition
 from app.domain.execution import ExecutionEvidence, RunDetail
 from app.domain.tool_contracts import PluginRelease
@@ -98,29 +98,9 @@ def project_result(run: RunDetail) -> ResultRead:
             return {key: readable_value(child) for key, child in value.items()}
         return value
 
-    if run.status == "failed" and run.error_code in {None, "workflow_nodes_failed"}:
-        latest_nodes: dict[str, ExecutionEvidence] = {}
-        for record in evidence:
-            latest = latest_nodes.get(record.node_id)
-            if record.kind == "node" and (latest is None or record.attempt > latest.attempt):
-                latest_nodes[record.node_id] = record
-        # A recovered attempt must not explain another step's terminal failure.
-        if any(
-            node.status == "failed"
-            and (
-                node.error_code == "agent_output_invalid"
-                or any(
-                    record.kind == "agent"
-                    and record.parent_id == node.id
-                    and record.status == "failed"
-                    and record.error_code == "agent_output_invalid"
-                    for record in evidence
-                )
-            )
-            for node in latest_nodes.values()
-        ):
-            result.error_code = "agent_output_invalid"
-    result.error_category = project_model_failure(result.error_code, evidence)
+    result.error_code, result.error_category = project_run_failure(
+        run.status, run.error_code, evidence
+    )
     result.unknown_evidence_ids, result.read_unknown_evidence_ids = unknown_evidence(
         run.spec.model_dump(by_alias=True), [e.model_dump(by_alias=True) for e in evidence]
     )

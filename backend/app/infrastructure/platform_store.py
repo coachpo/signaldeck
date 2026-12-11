@@ -74,11 +74,9 @@ class PlatformStore(PlatformRunStore):
             outcome = "created" if pointer is None else "updated"
             revision = session.get(PackageRevisionRow, (package_key, package_hash))
             if revision is not None:
-                if (
-                    revision.source != source
-                    or revision.definition != definition
-                    or revision.plan != plan
-                ):
+                # Stored source and plans derive from the definition; a revision saved by an
+                # earlier release may render them differently, which is not a conflict.
+                if revision.definition != definition:
                     raise ApplicationError(
                         "revision_conflict", "Immutable revision differs", status=409
                     )

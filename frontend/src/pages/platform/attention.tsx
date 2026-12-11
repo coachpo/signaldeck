@@ -40,7 +40,7 @@ export function AttentionPage() {
       <time className="text-sm text-muted-foreground" dateTime={item.occurredAt}>{new Date(item.occurredAt).toLocaleString()}</time>
       {item.hasUnknownResults && <p className="text-sm">读取结果未确认。可查看执行过程或重新读取，无需核实该读取是否保存。</p>}
       {item.hasUnknownEffects && <p className="text-sm">保存状态待核实。请核对目标位置和执行过程；标为已查看不会确认操作成功。</p>}
-      {item.errorCode && <ExecutionDiagnostic code={item.errorCode} category={item.errorCategory} />}
+      {item.errorCode && <ExecutionDiagnostic code={item.errorCode} category={item.errorCategory} hasRun={!!item.runId} />}
       <div className="flex flex-wrap gap-2">
         {item.runId && <Button asChild variant="outline"><Link to={`/runs/${encodeURIComponent(item.runId)}`}>查看结果</Link></Button>}
         {item.hasUnknownEffects && item.runId && <Button asChild variant="outline"><Link to={`/runs/${encodeURIComponent(item.runId)}?tab=evidence`}>核实执行过程</Link></Button>}

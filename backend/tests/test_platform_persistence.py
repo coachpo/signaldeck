@@ -131,7 +131,10 @@ def test_revision_and_success_outputs_are_immutable(store: PlatformStore):
     assert store.get_package("p")["source"] == "v2"
     assert store.get_package("p", "h1")["source"] == "v1"
     with pytest.raises(ApplicationError):
-        store.save_package("p", "changed", {"v": 1}, {"plan": 1}, "h1")
+        store.save_package("p", "changed", {"v": "changed"}, {"plan": 1}, "h1")
+    # Source and plans derive from the definition; another rendering never replaces them.
+    assert store.save_package("p", "changed", {"v": 1}, {"plan": 9}, "h1")["source"] == "v1"
+    assert store.get_package("p", "h1")["plan"] == {"plan": 1}
     store.create_run(spec(), "launch-1")
     store.project_run("run-1", "succeeded", {"amount": "1.00"})
     store.project_run("run-1", "succeeded", {"amount": "1.00"})

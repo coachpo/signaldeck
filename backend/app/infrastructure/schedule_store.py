@@ -124,11 +124,15 @@ class ScheduleStore:
         schedule_id: str | None = None,
         *,
         create_only: bool = False,
+        update_only: bool = False,
     ) -> ScheduleRecord:
         schedule_id = schedule_id or str(uuid4())
         with self.session_factory() as session, session.begin():
             _lock(session, schedule_id)
             row = session.get(ScheduleRow, schedule_id)
+            # Deletion is final: an update from a stale view must not bring a schedule back.
+            if update_only and (row is None or row.desired_deleted):
+                raise ApplicationError("schedule_not_found", "Schedule is unavailable", status=404)
             payload = definition.model_dump(mode="json", by_alias=True)
             if row is None:
                 row = ScheduleRow(

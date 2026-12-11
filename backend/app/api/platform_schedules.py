@@ -131,13 +131,15 @@ async def update_schedule(
     schedule_id: str, payload: ScheduleDefinition, service: Service
 ) -> ScheduleRecord:
     existing = service.store.get(schedule_id)
+    if existing is None or existing.desired_deleted:
+        raise ApplicationError("schedule_not_found", "Schedule is unavailable", status=404)
     # Timing/pause repair remains available when a referenced task was removed.
-    if existing is None or any(
+    if any(
         getattr(existing, field) != getattr(payload, field)
         for field in ("package_key", "workflow_key", "parameters", "execution_options")
     ):
         _validate_definition(payload)
-    return await service.save(payload, schedule_id)
+    return await service.save(payload, schedule_id, update_only=True)
 
 
 @router.get("/{schedule_id}/fires", response_model=FireList)

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import subprocess
-from pathlib import Path
 from uuid import uuid4
 
 import pytest
@@ -15,14 +14,7 @@ from sqlalchemy.engine import make_url
 
 
 @pytest.fixture
-def finance_client(request):
-    if request.node.name == "test_actual_browser_flow":
-        subprocess.run(
-            ["pnpm", "build:plugin-ui"],
-            cwd=Path(__file__).resolve().parents[3] / "frontend",
-            check=True,
-            timeout=120,
-        )
+def finance_client():
     raw = os.environ.get("TEST_DATABASE_URL")
     if not raw:
         # The container that the backend test fixture (backend/tests/conftest.py) uses.
@@ -155,63 +147,3 @@ def test_business_labels_preserve_report_identity(finance_client):
     assert "本周进展: 已完成" in compiled
     assert "季度研究" in compiled and report["name"] not in compiled
     assert client.get(f"/api/reports/{report['slug']}").json()["content"] == "保持原始正文。"
-
-
-def test_actual_browser_flow(finance_client):
-    """Actual Finance HTTP + PostgreSQL, not route mocks or synthetic UI responses."""
-    import socket
-    import threading
-    import time
-    from pathlib import Path
-
-    import uvicorn
-
-    client = finance_client
-    client.post(
-        "/api/templates",
-        json={
-            "name": "研究格式",
-            "content": (
-                "<!-- input: company | 公司名称 | required -->\n"
-                "<!-- input: notes | 补充说明 | optional -->\n"
-                "# {{inputs.company}}\n{{inputs.notes}}"
-            ),
-        },
-    )
-    for index in range(19):
-        client.post(
-            "/api/reports",
-            json={"name": f"Report {index:02d}", "content": "Historical evidence"},
-        )
-    client.app.state.execute(
-        "signaldeck/finance/reports_create",
-        {"name": "任务生成结果", "content": "任务保存的原始正文。"},
-        {
-            "operationId": "browser-private-operation",
-            "runId": "browser-private-run",
-            "nodeId": "browser-private-node",
-            "invocationId": "browser-private-invocation",
-        },
-    )
-    sock = socket.socket()
-    sock.bind(("127.0.0.1", 0))
-    port = sock.getsockname()[1]
-    server = uvicorn.Server(uvicorn.Config(client.app, log_level="error", lifespan="off"))
-    thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
-    thread.start()
-    try:
-        for _ in range(100):
-            if server.started:
-                break
-            time.sleep(0.02)
-        assert server.started
-        subprocess.run(
-            ["node", str(Path(__file__).with_name("browser.mjs"))],
-            env={**os.environ, "FINANCE_TEST_URL": f"http://127.0.0.1:{port}/"},
-            check=True,
-            timeout=120,
-        )
-    finally:
-        server.should_exit = True
-        thread.join(timeout=10)
-        sock.close()

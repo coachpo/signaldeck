@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Query
+from pydantic import AwareDatetime
 
 from app.api.platform_dependencies import get_launch_service, get_platform_store
 from app.application.launch import LaunchService
@@ -46,17 +47,14 @@ def list_runs(
     origin: Literal["manual", "rerun", "reuse", "schedule"] | None = None,
     is_favorite: bool | None = Query(default=None, alias="isFavorite"),
     is_read: bool | None = Query(default=None, alias="isRead"),
-    created_from: datetime | None = Query(default=None, alias="createdFrom"),
-    created_to: datetime | None = Query(default=None, alias="createdTo"),
+    created_from: AwareDatetime | None = Query(default=None, alias="createdFrom"),
+    created_to: AwareDatetime | None = Query(default=None, alias="createdTo"),
     sort: Literal["created_desc", "created_asc", "title_asc", "title_desc"] = "created_desc",
-    snapshot_at: datetime | None = Query(default=None, alias="snapshotAt"),
+    snapshot_at: AwareDatetime | None = Query(default=None, alias="snapshotAt"),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
 ) -> RunList:
     snapshot_at = snapshot_at or datetime.now(UTC)
-    snapshot_at = snapshot_at.replace(tzinfo=UTC) if snapshot_at.tzinfo is None else snapshot_at
-    if created_to is not None and created_to.tzinfo is None:
-        created_to = created_to.replace(tzinfo=UTC)
     rows, total, unknown_ids, read_unknown_ids = query_history(
         store.session_factory,
         q=q,

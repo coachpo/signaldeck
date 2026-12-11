@@ -164,6 +164,91 @@ def test_schedule_creation_retry_uses_persisted_request_before_current_package_v
     assert conflict.status_code == 409 and conflict.json()["code"] == "schedule_identity_conflict"
 
 
+def test_schedule_update_never_restores_a_deleted_or_unknown_schedule(platform, monkeypatch):
+    from types import SimpleNamespace
+
+    from app.api import platform_schedules
+    from app.infrastructure.schedule_store import ScheduleStore
+
+    client, store, _ = platform
+    configured(client, store)
+    schedules = ScheduleStore(store.session_factory)
+    schedules.initialize()
+
+    async def save(definition, identity=None, **options):
+        return schedules.save(definition, identity, **options)
+
+    client.app.dependency_overrides[platform_schedules.get_schedule_service] = (
+        lambda: SimpleNamespace(store=schedules, save=save)
+    )
+    monkeypatch.setattr(platform_schedules, "get_platform_store", lambda: store)
+    request = {
+        "name": "Deleted schedule",
+        "packageKey": "api-package",
+        "workflowKey": "main",
+        "parameters": {"text": "accepted input"},
+        "cron": "0 9 * * *",
+    }
+    created = client.post("/api/schedules", json=request)
+    assert created.status_code == 201, created.text
+    schedule_id = created.json()["id"]
+    # A stale tab or an open editor still sends the full settings after a delete.
+    schedules.mark_deleted(schedule_id)
+    deleted = schedules.get(schedule_id)
+    for identity in (schedule_id, "never-created"):
+        restored = client.patch(f"/api/schedules/{identity}", json={**request, "paused": True})
+        assert restored.status_code == 404
+        assert restored.json()["code"] == "schedule_not_found"
+    assert schedules.get(schedule_id) == deleted
+    assert schedules.get("never-created") is None
+
+
+def test_history_search_reads_outputs_not_attachment_references(platform):
+    client, store, _ = platform
+    configured(client, store)
+    launched = client.post(
+        "/api/workflow-packages/api-package/launches",
+        json={"workflowKey": "main", "parameters": {"text": "report"}, "launchId": "large"},
+    )
+    assert launched.status_code == 201, launched.text
+    run_id = launched.json()["id"]
+    store.project_run(run_id, "succeeded", {"text": "季度复盘" * 2000})
+    assert client.get(f"/api/runs/{run_id}/result").json()["status"] == "succeeded"
+    for word in ("sha256", "digest", "artifact"):
+        assert client.get("/api/runs", params={"q": word}).json()["total"] == 0, word
+    small = client.post(
+        "/api/workflow-packages/api-package/launches",
+        json={"workflowKey": "main", "parameters": {"text": "note"}, "launchId": "small"},
+    ).json()["id"]
+    store.project_run(small, "succeeded", {"text": "季度复盘摘要"})
+    assert [
+        item["id"] for item in client.get("/api/runs", params={"q": "复盘摘要"}).json()["items"]
+    ] == [small]
+
+
+def test_history_search_reads_an_inline_list_output_naming_the_reference_key(platform):
+    client, store, _ = platform
+    configured(client, store)
+    manifest = json.loads(source("list-package"))
+    workflow = manifest["workflows"]["main"]
+    workflow["outputSchema"] = {"type": "array", "items": {"type": "string"}}
+    workflow["outputMapping"] = {
+        "array": [{"value": "$artifact"}, {"ref": "nodes.echo.output.text"}]
+    }
+    created = client.post("/api/workflow-packages", json={"manifestSource": json.dumps(manifest)})
+    assert created.status_code == 201, created.text
+    launched = client.post(
+        "/api/workflow-packages/list-package/launches",
+        json={"workflowKey": "main", "parameters": {"text": "list"}, "launchId": "list"},
+    )
+    assert launched.status_code == 201, launched.text
+    run_id = launched.json()["id"]
+    store.project_run(run_id, "succeeded", ["$artifact", "季度复盘"])
+    assert [
+        item["id"] for item in client.get("/api/runs", params={"q": "季度复盘"}).json()["items"]
+    ] == [run_id]
+
+
 def test_reuse_pins_original_revision_preserves_output_and_tracks_source(platform):
     client, store, _ = platform
     configured(client, store)

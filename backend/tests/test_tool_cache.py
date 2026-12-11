@@ -497,3 +497,37 @@ def test_cache_expiring_during_release_validation_fetches_fresh_without_extendin
         }
 
     asyncio.run(scenario())
+
+
+def test_release_validation_cancelled_with_its_worker_lease_is_validated_again(storage):
+    async def scenario():
+        platform, evidence, cache = storage
+        tool, policy = definition(), ToolReadCachePolicy(ttl_seconds=60)
+        source = ToolGateway(ToolCatalog((release(tool),)), Transport(), evidence, cache=cache)
+        await source.call(tool.tool_id, {"value": "one"}, prepare(platform, "source", tool, policy))
+        entered, held = asyncio.Event(), asyncio.Event()
+
+        class HeldValidation(Transport):
+            validations = 0
+
+            async def verify_release(self, release, tool, context):
+                self.validations += 1
+                if self.validations == 1:
+                    entered.set()
+                    await held.wait()
+                return await super().verify_release(release, tool, context)
+
+        transport = HeldValidation()
+        gateway = ToolGateway(ToolCatalog((release(tool),)), transport, evidence, cache=cache)
+        later = prepare(platform, "later", tool, policy)
+        interrupted = asyncio.create_task(gateway.call(tool.tool_id, {"value": "one"}, later))
+        await asyncio.wait_for(entered.wait(), 10)
+        # A lost activity lease cancels validation; Temporal retries the same operation.
+        interrupted.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await interrupted
+        recovered = await gateway.call(tool.tool_id, {"value": "one"}, later)
+        assert recovered.status == "succeeded" and recovered.cache_provenance.hit
+        assert transport.validations == 2 and transport.calls == 0
+
+    asyncio.run(scenario())

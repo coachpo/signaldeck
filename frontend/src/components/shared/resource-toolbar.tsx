@@ -14,6 +14,8 @@ type ResourceToolbarSearchProps = {
   testId?: string;
   value: string;
   onChange: (value: string) => void;
+  /** Reports input method composition; the value is not final while it is true. */
+  onCompositionChange?: (composing: boolean) => void;
 };
 
 export type ResourceToolbarProps = {
@@ -35,6 +37,7 @@ function ResourceToolbarSearch({
   testId,
   value,
   onChange,
+  onCompositionChange,
 }: ResourceToolbarSearchProps) {
   return (
     <div className="relative max-w-sm flex-1" role="search">
@@ -55,6 +58,8 @@ function ResourceToolbarSearch({
         data-testid={testId}
         value={value}
         onChange={(event) => onChange(event.target.value)}
+        onCompositionStart={() => onCompositionChange?.(true)}
+        onCompositionEnd={() => onCompositionChange?.(false)}
       />
     </div>
   );

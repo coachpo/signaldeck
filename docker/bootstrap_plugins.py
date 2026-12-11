@@ -19,6 +19,18 @@ def request(url: str, *, payload: object | None = None) -> dict:
         return json.loads(response.read(4 * 1024 * 1024))
 
 
+def failure(exc: BaseException) -> str:
+    """Name a failure without echoing descriptors, response bodies or endpoint details."""
+    if isinstance(exc, urllib.error.HTTPError):
+        try:
+            code = json.loads(exc.read(64 * 1024)).get("code")
+        except (OSError, ValueError, AttributeError):
+            code = None
+        valid = isinstance(code, str) and code.replace("_", "").isalnum() and len(code) <= 64
+        return f"HTTP {exc.code} {code}" if valid else f"HTTP {exc.code}"
+    return type(exc).__name__
+
+
 def main() -> None:
     api = os.environ.get("SIGNALDECK_API_URL", "http://app:8000/api").rstrip("/")
     enabled = set(os.environ.get("SIGNALDECK_PLUGINS", "").split(","))
@@ -30,9 +42,10 @@ def main() -> None:
         resources = {
             item["resourceId"] for item in request(api + "/resources")["items"]
         }
-    except Exception:
+    except Exception as exc:
         print(
-            "Plugin bootstrap skipped: Core API unavailable; existing configuration retained"
+            f"Plugin bootstrap skipped: Core API unavailable ({failure(exc)}); "
+            "existing configuration retained"
         )
         return
     for plugin in defaults:
@@ -44,16 +57,17 @@ def main() -> None:
         if previous and not refresh:
             print("Existing plugin configuration retained: " + plugin["pluginId"])
         else:
-            release = None
+            release, reason = None, ""
             for attempt in range(10):
                 try:
                     release = request(plugin["descriptorUrl"])
                     break
-                except Exception:
+                except Exception as exc:
+                    reason = failure(exc)
                     if attempt < 9:
                         time.sleep(1)
             if release is None:
-                print("Plugin unavailable; Core remains usable: " + plugin["pluginId"])
+                print(f"Plugin unavailable; Core remains usable: {plugin['pluginId']} ({reason})")
                 continue
 
         try:
@@ -72,8 +86,8 @@ def main() -> None:
                     request(api + "/resources", payload=resource)
                     resources.add(resource["resourceId"])
             print("Local plugin defaults ready: " + plugin["pluginId"])
-        except Exception:
-            print("Plugin configuration rejected: " + plugin["pluginId"])
+        except Exception as exc:
+            print(f"Plugin configuration rejected: {plugin['pluginId']} ({failure(exc)})")
 
 
 if __name__ == "__main__":

@@ -266,6 +266,140 @@ def test_attention_pages_exclude_updates_after_watermark_and_use_safe_dag_catego
     )
 
 
+def test_attention_explains_a_failed_run_exactly_like_its_result(platform):
+    client, store, _ = platform
+    configured(client, store)
+
+    def failed_run(identity, steps):
+        run_id = launch(client, store, identity)
+        with store.session_factory() as session, session.begin():
+            row = session.get(RunRow, run_id)
+            row.status, row.error_code = "failed", "workflow_nodes_failed"
+        evidence = []
+        for step, attempts in steps.items():
+            node = f"{identity}-{step}-node"
+            evidence.append(
+                ExecutionEvidence(
+                    id=node,
+                    run_id=run_id,
+                    node_id=step,
+                    kind="node",
+                    status="failed",
+                    error_code=attempts[-1][0],
+                )
+            )
+            for attempt, (code, category) in enumerate(attempts, start=1):
+                agent = f"{identity}-{step}-agent-{attempt}"
+                evidence += [
+                    ExecutionEvidence(
+                        id=agent,
+                        run_id=run_id,
+                        node_id=step,
+                        kind="agent",
+                        parent_id=node,
+                        status="failed",
+                        attempt=attempt,
+                        error_code=code,
+                    ),
+                    ExecutionEvidence(
+                        id=f"{identity}-{step}-model-{attempt}",
+                        run_id=run_id,
+                        node_id=step,
+                        kind="model",
+                        parent_id=agent,
+                        status="succeeded" if category is None else "failed",
+                        error_code=None if category is None else code,
+                        metadata={} if category is None else {"errorCategory": category},
+                    ),
+                ]
+        store.record_evidence_batch(evidence)
+        return run_id
+
+    invalid = ("agent_output_invalid", None)
+    authentication = ("model_http_error", "authentication")
+    quota = ("model_http_error", "quota")
+    cases = {
+        failed_run("invalid", {"echo": [invalid]}): ("agent_output_invalid", None),
+        failed_run("retried", {"echo": [invalid, authentication]}): (
+            "workflow_nodes_failed",
+            "authentication",
+        ),
+        failed_run("mixed", {"echo": [invalid], "other": [authentication]}): (
+            "workflow_nodes_failed",
+            "authentication",
+        ),
+        failed_run("several", {"echo": [invalid], "other": [authentication], "third": [quota]}): (
+            "workflow_nodes_failed",
+            None,
+        ),
+    }
+    items = client.get("/api/attention", params={"view": "all"}).json()["items"]
+    for run_id, expected in cases.items():
+        result = client.get(f"/api/runs/{run_id}/result").json()
+        update = next(item for item in items if item["runId"] == run_id)
+        assert (result["errorCode"], result["errorCategory"]) == expected
+        assert (update["errorCode"], update["errorCategory"]) == expected
+
+
+def test_history_and_attention_reject_times_without_an_offset(platform):
+    client, store, _ = platform
+    configured(client, store)
+    launch(client, store)
+    for path, name in (
+        ("/api/attention", "snapshotAt"),
+        ("/api/runs", "snapshotAt"),
+        ("/api/runs", "createdFrom"),
+        ("/api/runs", "createdTo"),
+    ):
+        response = client.get(path, params={name: "2026-12-11T10:00:00"})
+        assert response.status_code == 422, (path, name, response.text)
+        assert response.json()["code"] == "validation_error"
+        assert client.get(path, params={name: "2026-12-11T10:00:00Z"}).status_code == 200
+
+
+def test_update_identity_keeps_its_digest_so_saved_read_receipts_stay_valid(platform):
+    import hashlib
+    import json
+
+    client, store, _ = platform
+    configured(client, store)
+    run_id = launch(client, store, "receipt")
+    store.record_evidence_batch(
+        [
+            ExecutionEvidence(
+                id="receipt-node",
+                run_id=run_id,
+                node_id="echo",
+                kind="node",
+                status="succeeded",
+                output={"text": "kept"},
+            ),
+            ExecutionEvidence(
+                id="receipt-agent",
+                run_id=run_id,
+                node_id="echo",
+                kind="agent",
+                parent_id="receipt-node",
+                status="failed",
+                error_code="agent_execution_failed",
+            ),
+        ]
+    )
+    run = store.get_run(run_id)
+    facts = sorted(
+        (item.id, item.status, item.error_code) for item in run.evidence if item.kind != "attempt"
+    )
+    expected = hashlib.sha256(
+        json.dumps(
+            ["run", run_id, run.status, run.finished_at, [list(fact) for fact in facts]],
+            sort_keys=True,
+            default=str,
+        ).encode()
+    ).hexdigest()
+    items = client.get("/api/attention", params={"view": "all"}).json()["items"]
+    assert [item["id"] for item in items if item["runId"] == run_id] == [expected]
+
+
 def test_concurrent_first_patch_has_one_winner(platform):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier

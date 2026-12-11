@@ -77,7 +77,7 @@ export function PackagesPage() {
             </TableBody>
           </Table>
         </ResourceTableFrame>
-      ) : (
+      ) : packages.data && (
         <InventoryStatePanel
           title="还没有工作流"
           description="新建一个工作流集，填写任务说明、选择助手并安排步骤。也可以导入已有工作流。"

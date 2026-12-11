@@ -126,7 +126,7 @@ def make_spec(nodes=None, *, kind="deterministic", model_url=None, model_store=N
 
 
 @asynccontextmanager
-async def tool_server(events, *, network=False, offset=1):
+async def tool_server(events, *, network=False, offset=1, gates=None):
     release = make_release()
     definition = release.tools[0]
     server = Server("probe", version="v1")
@@ -166,6 +166,8 @@ async def tool_server(events, *, network=False, offset=1):
             if arguments["tag"] == "C":
                 ready_c.set()
                 await asyncio.wait_for(ready_e.wait(), timeout=10)
+            if gates and arguments["tag"] in gates:
+                await gates[arguments["tag"]].wait()
             await asyncio.sleep(arguments["delay"])
             events.append(("end", arguments["tag"], asyncio.get_running_loop().time()))
             return {**arguments, "value": arguments["value"] + offset}

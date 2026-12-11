@@ -115,3 +115,114 @@ def test_specific_terminal_reason_is_not_replaced_by_an_unrelated_output_failure
     run = invalid_output_run()
     run.status, run.error_code = status, code
     assert project_result(run).error_code == code
+
+
+def retried_step_run(first_code, first_category, final_code, final_category):
+    """One step whose two Agent attempts failed differently; the step keeps the final code."""
+    run = invalid_output_run(node_code=final_code)
+    run.evidence = run.evidence[:1]
+    for attempt, code, category in (
+        (1, first_code, first_category),
+        (2, final_code, final_category),
+    ):
+        run.evidence += [
+            ExecutionEvidence(
+                id=f"agent-{attempt}",
+                parent_id="node-final",
+                run_id=run.id,
+                node_id="echo",
+                kind="agent",
+                status="failed",
+                attempt=attempt,
+                error_code=code,
+            ),
+            ExecutionEvidence(
+                id=f"model-{attempt}",
+                parent_id=f"agent-{attempt}",
+                run_id=run.id,
+                node_id="echo",
+                kind="model",
+                status="succeeded" if category is None else "failed",
+                error_code=None if category is None else code,
+                metadata={} if category is None else {"errorCategory": category},
+            ),
+        ]
+    return run
+
+
+@pytest.mark.parametrize(
+    "first_code,first_category,final_code,final_category,expected_code",
+    [
+        (
+            "agent_output_invalid",
+            None,
+            "model_http_error",
+            "authentication",
+            "workflow_nodes_failed",
+        ),
+        (
+            "agent_output_invalid",
+            None,
+            "model_output_truncated",
+            "output_truncated",
+            "workflow_nodes_failed",
+        ),
+        ("model_http_error", "rate_limit", "model_http_error", "quota", "workflow_nodes_failed"),
+        ("model_http_error", "rate_limit", "agent_output_invalid", None, "agent_output_invalid"),
+    ],
+)
+def test_retried_step_failure_is_explained_by_its_final_attempt(
+    first_code, first_category, final_code, final_category, expected_code
+):
+    result = project_result(
+        retried_step_run(first_code, first_category, final_code, final_category)
+    )
+    assert result.error_code == expected_code
+    assert result.error_category == final_category
+
+
+@pytest.mark.parametrize(
+    "categories,expected_category",
+    [(["authentication"], "authentication"), (["quota", "rate_limit"], None)],
+)
+def test_confirmed_model_errors_in_other_steps_explain_the_run_before_invalid_output(
+    categories, expected_category
+):
+    run = invalid_output_run()
+    for index, category in enumerate(categories):
+        step = f"other-{index}"
+        run.evidence += [
+            ExecutionEvidence(
+                id=f"{step}-node",
+                run_id=run.id,
+                node_id=step,
+                kind="node",
+                status="failed",
+                error_code="model_http_error",
+            ),
+            ExecutionEvidence(
+                id=f"{step}-agent",
+                parent_id=f"{step}-node",
+                run_id=run.id,
+                node_id=step,
+                kind="agent",
+                status="failed",
+                error_code="model_http_error",
+            ),
+            ExecutionEvidence(
+                id=f"{step}-model",
+                parent_id=f"{step}-agent",
+                run_id=run.id,
+                node_id=step,
+                kind="model",
+                status="failed",
+                error_code="model_http_error",
+                metadata={"errorCategory": category},
+            ),
+        ]
+    result = project_result(run)
+    # Different confirmed categories name no single cause, but a rerun would still meet them.
+    assert (result.error_code, result.error_category) == (
+        "workflow_nodes_failed",
+        expected_category,
+    )

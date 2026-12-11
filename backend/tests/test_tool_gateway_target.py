@@ -81,8 +81,33 @@ class Evidence:
     async def get_operation(self, operation_id):
         return self.operations.get(operation_id)
 
-    async def count_execute_attempts(self, operation_id):
-        return sum(item[0] == operation_id and item[2] == "execute" for item in self.attempts)
+    def _outcomes(self, operation_id):
+        return {
+            item[1]: item[2]
+            for item in self.attempts
+            if item[0] == operation_id and isinstance(item[2], ToolResult)
+        }
+
+    async def count_execute_attempts(self, operation_id, excluding_codes=frozenset()):
+        outcomes = self._outcomes(operation_id)
+        return sum(
+            item[0] == operation_id
+            and item[2] == "execute"
+            and getattr(outcomes.get(item[1]), "code", None) not in excluding_codes
+            for item in self.attempts
+        )
+
+    async def close_interrupted_attempts(self, operation_id, through_attempt):
+        outcomes = self._outcomes(operation_id)
+        for item in list(self.attempts):
+            if (
+                item[0] == operation_id
+                and isinstance(item[2], str)
+                and item[1] <= through_attempt
+                and item[1] not in outcomes
+            ):
+                interrupted = ToolResult(status="unknown", code="worker_interrupted")
+                self.attempts.append((operation_id, item[1], interrupted))
 
     async def reserve_operation(self, operation):
         if operation.context.operation_id in self.operations:
@@ -324,10 +349,16 @@ def test_recovery_after_deadline_preserves_unconfirmed_write_effect():
                 input_digest=canonical_digest({"value": 1}),
             )
         )
+        # The earlier delivery began sending the write before its worker stopped.
+        await evidence.begin_attempt(invocation.operation_id, "execute")
         gateway = ToolGateway(ToolCatalog((release(definition),)), Transport([]), evidence)
         result = await gateway.call(definition.tool_id, {"value": 1}, invocation)
         assert result.status == "unknown" and result.code == "deadline_effect_unconfirmed"
-        assert not evidence.attempts
+        # Recovery after the deadline sends nothing; it only closes the stopped attempt.
+        assert [item[2] for item in evidence.attempts] == [
+            "execute",
+            ToolResult(status="unknown", code="worker_interrupted"),
+        ]
 
     asyncio.run(scenario())
 
@@ -671,5 +702,34 @@ def test_write_effect_before_deadline_response_loss_stays_unknown_without_replay
             await gateway.call(definition.tool_id, {"value": 1}, invocation)
         ).status == "unknown"
         assert transport.calls == 1 and transport.queries == 0
+
+    asyncio.run(scenario())
+
+
+class Admission:
+    """A resource limiter that refuses before admitting or fails after admitting."""
+
+    def __init__(self, admit):
+        self.admit = admit
+
+    @asynccontextmanager
+    async def acquire(self, resources, operation_id, deadline):
+        if not self.admit:
+            raise TimeoutError("External resource deadline exceeded")
+        yield
+        raise TimeoutError("External resource permit expired during the call")
+
+
+@pytest.mark.parametrize("effect", ["read", "write"])
+def test_refused_resource_permit_sends_nothing_and_confirms_no_effect(effect):
+    async def scenario():
+        definition = tool(effect)
+        transport = Transport([ToolResult(status="succeeded", output={"value": 2})])
+        gateway = ToolGateway(
+            ToolCatalog((release(definition),)), transport, Evidence(), limiter=Admission(False)
+        )
+        result = await gateway.call(definition.tool_id, {"value": 1}, context(definition))
+        # The call never reached the plugin, so no write can have happened.
+        assert result.status == "failed" and transport.calls == 0
 
     asyncio.run(scenario())

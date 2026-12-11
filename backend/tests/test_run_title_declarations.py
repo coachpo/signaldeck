@@ -78,6 +78,8 @@ def test_history_title_selection_uses_frozen_declarations_not_business_aliases(p
         assert [r["id"] for r in result["items"]] == [ids[index]]
         assert client.get(f"/api/runs/{ids[index]}/result").json()["title"] == query
     assert client.get("/api/runs", params={"q": "Ignored title alias"}).json()["total"] == 0
+    # The task name finds every run of that task, whatever title each run declares.
+    assert client.get("/api/runs", params={"q": "Frozen fallback"}).json()["total"] == 4
 
 
 def test_undeclared_title_and_question_are_ordinary_input(platform):

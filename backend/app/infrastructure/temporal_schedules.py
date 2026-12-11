@@ -52,8 +52,11 @@ class TemporalScheduleService:
         schedule_id: str | None = None,
         *,
         create_only: bool = False,
+        update_only: bool = False,
     ) -> ScheduleRecord:
-        record = self.store.save(definition, schedule_id, create_only=create_only)
+        record = self.store.save(
+            definition, schedule_id, create_only=create_only, update_only=update_only
+        )
         return await self.store.synchronize(record.id, self._apply, self.task_queue)
 
     async def delete(self, schedule_id: str) -> None:

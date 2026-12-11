@@ -13,5 +13,14 @@ assert.match(vm.runInContext('new FormatDocument(original).visible', context), /
 const field = vm.runInContext('(() => { const doc = new FormatDocument("# 摘要\\n"); return doc.serialize(doc.visible + doc.addField("本周进展", true)); })()', context);
 assert.match(field, /<!-- input: field_1 \| 本周进展 \| required -->/);
 assert.match(field, /\{\{inputs.field_1\}\}/);
-assert.equal(vm.runInContext('financeError(503, "private failure", "POST")', context), '暂时未能确认操作结果。草稿已保留，请先查看列表确认是否已保存，再决定是否重试。');
-console.log('Readable format editing preserves original text and code.');
+const unconfirmed = '暂时未能确认操作结果。草稿已保留，请先查看列表确认是否已保存，再决定是否重试。';
+for (const [status, code, operation, message] of [
+  [503, 'private failure', 'save', unconfirmed],
+  [0, '', 'save', unconfirmed],
+  [400, 'duplicate_template_name', 'save', '已有同名格式，请换一个名称后保存。'],
+  [400, 'private rejection', 'save', '未能保存，草稿已保留。请检查内容后重试。'],
+  [502, '', 'read', '报告工作区暂时无法读取。请稍后重试。'],
+  [413, '', 'upload', '文件过大，请缩小文件后重新上传。'],
+  [503, '', 'delete', '暂时未能确认是否已删除。请先查看列表确认，再决定是否重试。'],
+]) assert.equal(vm.runInContext(`financeError(${status}, ${JSON.stringify(code)}, ${JSON.stringify(operation)})`, context), message);
+console.log('Readable format editing preserves original text and code; failures name their outcome.');

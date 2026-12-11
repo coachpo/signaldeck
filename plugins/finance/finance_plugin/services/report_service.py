@@ -24,6 +24,7 @@ from sqlalchemy.orm import Session
 _MAX_NAME_LENGTH = 200
 _DATETIME_SUFFIX_LENGTH = 16
 _DEFAULT_EXTERNAL_REPORT_BASENAME = "external_report"
+_DEFAULT_UPLOADED_REPORT_BASENAME = "uploaded_report"
 _CREATED_BY_PROVENANCE_ERROR_MESSAGE = (
     "Report createdBy provenance is server-owned and cannot be supplied for non-agent reports."
 )
@@ -91,22 +92,18 @@ class ReportService:
         self,
         *,
         content: str,
-        slug: str,
+        slug: str | None,
         name: str,
         metadata: Mapping[str, object] | None = None,
     ) -> ReportRead:
-        normalized_slug = self._normalize_name(slug)
-        if not normalized_slug:
-            raise ApiError(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                code="invalid_slug",
-                message="Slug must contain at least one alphanumeric character",
+        if slug is None:
+            normalized_slug = self._generate_unique_slug(
+                name, fallback=_DEFAULT_UPLOADED_REPORT_BASENAME
             )
-        if len(normalized_slug) > _MAX_NAME_LENGTH:
-            normalized_slug = normalized_slug[:_MAX_NAME_LENGTH].rstrip("_")
-
-        if self.repository.get_by_slug(normalized_slug) is not None:
-            raise self._slug_conflict_error(normalized_slug)
+        else:
+            normalized_slug = self._normalize_slug(slug)
+            if self.repository.get_by_slug(normalized_slug) is not None:
+                raise self._slug_conflict_error(normalized_slug)
 
         self._ensure_non_agent_provenance_not_supplied(source="uploaded", metadata=metadata)
         validated_metadata = ReportMetadata.model_validate(metadata or {})
@@ -377,10 +374,12 @@ class ReportService:
 
         return report_name
 
-    def _generate_unique_slug(self, base_value: str) -> str:
+    def _generate_unique_slug(
+        self, base_value: str, *, fallback: str = _DEFAULT_EXTERNAL_REPORT_BASENAME
+    ) -> str:
         normalized_slug = self._normalize_name(base_value)
         if not normalized_slug:
-            normalized_slug = _DEFAULT_EXTERNAL_REPORT_BASENAME
+            normalized_slug = fallback
 
         if len(normalized_slug) > _MAX_NAME_LENGTH:
             normalized_slug = normalized_slug[:_MAX_NAME_LENGTH].rstrip("_")

@@ -20,13 +20,13 @@ Core 表由 [`platform_models.py`](../backend/app/infrastructure/platform_models
 | 写入 | 身份或修订 | 幂等与冲突 |
 | --- | --- | --- |
 | 启动、重跑、修改输入后启动 | 请求中的 `launchId`；`launch_digest` 覆盖包与 Workflow key、参数、来源和非空的预算覆盖 | 同一 `launchId` 且意图相同返回原 Run；意图或包修订不同为 `launch_identity_conflict`。 |
-| 保存包修订 | (`package_key`, `package_hash`) | 同身份内容不同为 `revision_conflict`。 |
+| 保存包修订 | (`package_key`, `package_hash`) | 同身份定义不同为 `revision_conflict`；定义相同时保留已存的规范化源码和计划。 |
 | 登记插件发布 | (`plugin_id`, `artifact_digest`) | 同身份描述不同为 `release_conflict`。 |
 | 创建计划 | 请求中的 `requestId` 成为 schedule ID | 同定义重试返回原记录且不增加修订；定义不同为 `schedule_identity_conflict`。 |
 | 手动触发计划 | (`schedule_id`, `triggerId`) | 同一 `triggerId` 返回原回执。 |
 | 保存草稿 | 客户端 ID 与 `revision`（新草稿为 0，每次内容变化加 1） | 内容相同的重复写入幂等；修订过期为 `draft_conflict`；`pending` 期间除 `pending`、`bindingToken` 外的变化为 `draft_pending`。 |
 | 删除草稿 | 查询参数 `revision`（≥1） | 修订过期为 `draft_conflict`；`pending` 且其 `launchId` 还没有 Run 时为 `draft_pending`。 |
-| 保存常用配置 | 请求的 `packageHash` 须等于当前包指针 | 不等为 `preset_package_changed`。 |
+| 保存常用配置 | 请求的 `packageHash` 须等于当前包指针；保持原 `packageHash`、输入和预算覆盖、只改名称、收藏或置顶的更新除外 | 不等为 `preset_package_changed`。 |
 | 修改结果标记 | `expectedRevision`（无记录时为 0），至少一个非 null 字段 | 修订过期为 `result_metadata_conflict`。 |
 | 标记执行更新 | 更新身份与 `expectedRevision` | 该身份已不是当前状态为 `attention_changed`；修订过期为 `attention_read_conflict`。 |
 
@@ -40,7 +40,7 @@ Core 表由 [`platform_models.py`](../backend/app/infrastructure/platform_models
 
 `platform_task_presets.parameters` 是可空 JSONB，用三种值区分含义：JSON `null` 表示只收藏任务、不含输入；SQL NULL 表示显式保存的 `null` 输入；其他 JSON 值原样保存。读取由值和 `parameters IS NULL` 推导 `hasParameters`。请求省略 `hasParameters` 时按 `parameters` 是否非 null 推断，因此保存 `null` 输入必须显式发送 `hasParameters: true`；`hasParameters: false` 同时带非 null 输入会被拒绝。
 
-保存时在包锁内核对 `packageHash`，按当前定义校验输入 schema 和预算覆盖，并把覆盖写入 `platform_task_preset_execution`；没有该行视为没有覆盖。读取按当前定义重新校验，返回 `validationStatus`（`valid`、`invalid`、`unavailable`、`not_applicable`）、`needsRevalidation` 和诊断；失效的输入或覆盖只报告为 `invalid`，不改写或删除。列表按置顶、收藏、更新时间排序。
+保存时在包锁内核对 `packageHash`，按当前定义校验输入 schema 和预算覆盖，并把覆盖写入 `platform_task_preset_execution`；没有该行视为没有覆盖。只改名称、收藏或置顶的更新不核对当前定义，原输入仍按下述读取规则等待重新核对。读取按当前定义重新校验，返回 `validationStatus`（`valid`、`invalid`、`unavailable`、`not_applicable`）、`needsRevalidation` 和诊断；失效的输入或覆盖只报告为 `invalid`，不改写或删除。列表按置顶、收藏、更新时间排序。
 
 ## 快照与凭据版本
 
@@ -61,7 +61,7 @@ Run 的不可变快照就是 `platform_runs.spec` 中的 `ResolvedRunSpec`，与
 | `model`、`tool` | 本次 Agent 执行的 `agent` 证据；工具证据的 ID 即 operation ID，另存限定的 `toolId`。 |
 | `attempt` | `model` 或 `tool` 证据；`metadata.networkKind` 为模型的 `model_request`，或工具的 `execute`、`query`、`cache_validation`。 |
 
-调用归属树与编译计划的依赖图分开保存：多上游汇聚节点只有一条 Run/节点/Agent 归属链，多个来源由计划中的边和输入引用关联，不伪造多个父级。同一工具 operation 的执行所有权使用会话级 `pg_try_advisory_lock`，不另设待执行队列表；锁只防止存活调用重叠执行，不能证明外部写入没有发生，等待与恢复见[架构说明](../backend/ARCHITECTURE.md#运行与证据)。
+调用归属树与编译计划的依赖图分开保存：多上游汇聚节点只有一条 Run/节点/Agent 归属链，多个来源由计划中的边和输入引用关联，不伪造多个父级。同一工具 operation 的执行所有权使用会话级 `pg_try_advisory_lock`，不另设待执行队列表；锁只防止存活调用重叠执行，不能证明外部写入没有发生，等待与恢复见[架构说明](../backend/ARCHITECTURE.md#运行与证据)。取得所有权时，停止的前一所有者留下的 `running` 网络 attempt 记为 `unknown`，错误代码 `worker_interrupted`。Agent 调用结束时，它名下仍在进行的模型与工具调用及其网络 attempt 记为 `unknown`/`worker_interrupted`，之后到达的真实结果仍可替换；这时或引擎直接结束 Run 时，尚未发出请求的 `pending` 工具调用记为 `cancelled`，之后的投递也不再发出它，因此不计入未知效果或未知结果。
 
 模型证据与其网络 attempt 在同一事务确认。二者的 metadata 保存 `resourceId`、`modelBindingDigest`（含凭据修订的绑定摘要，最近观察按它对应当前配置）、实际请求的 `outputTokenLimit` 与 `outputTokenLimitParameter`、供应商报告的 `usage.inputTokens`/`usage.outputTokens`（未报告为 null，不推断）和闭合的 `finishReason`；没有 `metadata.usage` 的旧证据从成功响应里的 SDK 用量读取，只采用正数，零值视为未知。失败另存 `failureType` 和 `errorCategory`：HTTP 失败只按状态码和结构化错误标识归为 `quota`、`authentication`、`rate_limit`、`model`、`input` 或 `unknown`，不保存供应商错误正文；输出超限、用量缺失和截断分别为 `output_limit`、`usage_unavailable` 和 `output_truncated`，对应稳定失败代码 `model_output_limit_exceeded`、`model_usage_unavailable` 和 `model_output_truncated`，并保留已报告的用量和结束原因。Agent 预算耗尽记为 `agent_budget_exceeded`，读取时归为 `budget_exceeded`。
 

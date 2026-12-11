@@ -70,7 +70,21 @@ def test_presets_persist_revalidate_and_do_not_modify_execution(
                 "isPinned",
             )
         }
-        assert client.put(f"/api/task-presets/{identity}", json=replacement).status_code == 409
+        # Renaming, unpinning or unfavoriting keeps the saved inputs awaiting review.
+        flags_only = {**replacement, "name": "Morning digest", "isPinned": False}
+        toggled = client.put(f"/api/task-presets/{identity}", json=flags_only)
+        assert toggled.status_code == 200, toggled.text
+        assert toggled.json()["isPinned"] is False and toggled.json()["name"] == "Morning digest"
+        assert toggled.json()["packageHash"] == payload["packageHash"]
+        assert toggled.json()["parameters"] == {"text": "Business input"}
+        assert toggled.json()["needsRevalidation"] is True
+        # Changing inputs against the earlier task definition still needs a review first.
+        stale_edit = client.put(
+            f"/api/task-presets/{identity}",
+            json={**flags_only, "parameters": {"text": "yes"}},
+        )
+        assert stale_edit.status_code == 409
+        assert stale_edit.json()["code"] == "preset_package_changed"
         replacement.update(packageHash=current_hash, parameters={"text": "yes"})
         updated = client.put(f"/api/task-presets/{identity}", json=replacement)
         assert updated.status_code == 200, updated.text
@@ -106,6 +120,21 @@ def test_closed_inputs_bookmarks_and_credentials(session_factory: sessionmaker[S
             client.post("/api/task-presets", json={**payload, "credentials": {}}).status_code == 422
         )
         assert len(client.get("/api/task-presets").json()["items"]) == 1
+        document = json.loads(source())
+        document["metadata"]["description"] = "Changed task"
+        assert (
+            client.patch(
+                "/api/workflow-packages/api-package", json={"manifestSource": json.dumps(document)}
+            ).status_code
+            == 200
+        )
+        unfavorited = client.put(
+            f"/api/task-presets/{bookmark.json()['id']}",
+            json={"name": "Bookmark", "packageHash": package["packageHash"], "isFavorite": False},
+        )
+        assert unfavorited.status_code == 200, unfavorited.text
+        assert unfavorited.json()["isFavorite"] is False
+        assert unfavorited.json()["hasParameters"] is False
 
 
 @pytest.mark.parametrize(

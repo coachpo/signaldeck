@@ -61,14 +61,38 @@ def compile_package(package: PackageDefinition | dict[str, Any]) -> CompiledPack
     for agent in canonical["agents"].values():
         agent["tools"] = sorted(set(agent["tools"]))
         agent["resources"] = sorted(set(agent["resources"]))
+    canonical = _storable_numbers(canonical)
     content_hash = hashlib.sha256(
         json.dumps(
             canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
         ).encode()
     ).hexdigest()
-    return CompiledPackage(
-        package=PackageDefinition.model_validate(canonical), plans=plans, content_hash=content_hash
-    )
+    canonical_package = PackageDefinition.model_validate(canonical)
+    if canonical_package != package:
+        # Diagnostics above point at the submitted source; stored plans locate edges in the
+        # canonical source, so equal content always compiles to equal plans.
+        plans = {
+            key: _compile_workflow(key, workflow, canonical_package)
+            for key, workflow in sorted(canonical_package.workflows.items())
+        }
+    return CompiledPackage(package=canonical_package, plans=plans, content_hash=content_hash)
+
+
+def _storable_numbers(value: Any) -> Any:
+    """Write numbers as PostgreSQL JSONB returns them, so stored content keeps its hash.
+
+    JSONB drops the sign of -0.0 and returns floats that JSON writes with an exponent, all
+    integral from 1e16 up, as integers. Both forms keep the same numeric value.
+    """
+    if isinstance(value, float):
+        if value == 0:
+            return 0.0
+        return int(value) if abs(value) >= 1e16 else value
+    if isinstance(value, dict):
+        return {key: _storable_numbers(child) for key, child in value.items()}
+    if isinstance(value, list):
+        return [_storable_numbers(child) for child in value]
+    return value
 
 
 def _definition_error_path(value: Any, location: tuple[str | int, ...]) -> str:

@@ -20,12 +20,12 @@ export function LaunchPage() {
         {Object.entries(pkg.definition.workflows).map(([key, workflow]) => (
           <section key={key} className="flex flex-wrap items-center justify-between gap-3 border-b border-ui-separator pb-4">
             <div className="flex min-w-0 flex-col gap-1">
-              <h2 className="font-medium">{workflow.name || "未命名任务"}</h2>
+              <h2 className="font-medium">{workflow.name || key}</h2>
               {workflow.description && <p className="text-sm text-muted-foreground">{workflow.description}</p>}
             </div>
             <Button asChild>
               <Link to={`/tasks/new?packageKey=${encodeURIComponent(pkg.key)}&workflowKey=${encodeURIComponent(key)}`}>
-                填写{workflow.name || "任务"}
+                填写{workflow.name || key}
               </Link>
             </Button>
           </section>

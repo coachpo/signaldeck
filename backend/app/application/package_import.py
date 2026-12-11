@@ -3,8 +3,7 @@
 from dataclasses import asdict
 from typing import Any, Protocol
 
-from app.application.definitions import canonical_source
-from app.domain.definition_parser import parse_package_source
+from app.application.definitions import compile_definition
 from app.domain.execution import ApplicationError
 from app.domain.schema_contract import DomainValidationError
 
@@ -25,12 +24,11 @@ class ImportStore(Protocol):
 def import_source(store: ImportStore, source: str, *, missing_only: bool) -> dict[str, Any]:
     """A rejected item does not prevent other sources from being imported."""
     try:
-        compiled = parse_package_source(source)
-        definition = compiled.package.model_dump(mode="json", by_alias=True)
+        compiled, definition, canonical = compile_definition(source)
         key = compiled.package.metadata.key
         outcome = store.import_package(
             key,
-            canonical_source(definition),
+            canonical,
             definition,
             {
                 name: plan.model_dump(mode="json", by_alias=True)

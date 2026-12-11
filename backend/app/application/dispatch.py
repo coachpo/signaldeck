@@ -54,6 +54,9 @@ class CommandDispatcher:
     async def dispatch_start(self, run_id: str) -> None:
         await self._deliver("start:" + run_id, run_id, "start")
 
+    async def dispatch_cancel(self, run_id: str) -> None:
+        await self._deliver("cancel:" + run_id, run_id, "cancel")
+
     async def _deliver(self, command_id: str, run_id: str, kind: str) -> bool:
         with self.store.command_delivery(command_id) as pending:
             rejection = self.store.command_rejection("start:" + run_id)

@@ -9,7 +9,7 @@ from uuid import uuid4
 from pydantic import JsonValue
 from sqlalchemy import Boolean, DateTime, ForeignKey, String, null, select
 from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy.orm import Mapped, column_property, mapped_column
+from sqlalchemy.orm import Mapped, Session, column_property, mapped_column
 
 from app.domain.budgets import ExecutionOptions, resolve_agent_budgets
 from app.domain.definitions import PackageDefinition
@@ -169,62 +169,93 @@ class TaskPresetStore:
             )
             if preset_id is not None and row is None:
                 raise ApplicationError("preset_not_found", "Saved task is unavailable", status=404)
-            if isinstance(payload, TaskPresetCreate):
-                package_key, workflow_key = payload.package_key, payload.workflow_key
+            if row is not None and self._keeps_inputs(session, row, payload):
+                # Renaming, favoriting or pinning leaves the saved inputs, and their review
+                # against a changed or removed task, untouched.
+                for key in ("name", "is_favorite", "is_pinned"):
+                    setattr(row, key, getattr(payload, key))
+                row.updated_at = datetime.now(UTC)
+                saved_id = row.id
             else:
-                assert row is not None
-                package_key, workflow_key = row.package_key, row.workflow_key
-            lock_identity(session, "package:" + package_key)
-            pointer = session.get(PackagePointerRow, package_key)
-            if pointer is None:
-                raise ApplicationError("package_not_found", "Task is unavailable", status=404)
-            if pointer.package_hash != payload.package_hash:
-                raise ApplicationError(
-                    "preset_package_changed",
-                    "Task changed; review and validate inputs again",
-                    status=409,
-                )
-            revision = session.get(PackageRevisionRow, (package_key, pointer.package_hash))
-            assert revision is not None
-            workflow = revision.definition["workflows"].get(workflow_key)
-            if workflow is None:
-                raise ApplicationError("workflow_not_found", "Task is unavailable", status=404)
-            resolve_agent_budgets(
-                PackageDefinition.model_validate(revision.definition),
-                workflow_key,
-                payload.execution_options,
-            )
-            if payload.has_parameters:
-                validate_preset_parameters(workflow["inputSchema"], payload.parameters)
-            now = datetime.now(UTC)
-            if row is None:
-                row = TaskPresetRow(
-                    id=str(uuid4()),
-                    package_key=package_key,
-                    workflow_key=workflow_key,
-                    created_at=now,
-                )
-                session.add(row)
-            for key in ("name", "package_hash", "is_favorite", "is_pinned"):
-                setattr(row, key, deepcopy(getattr(payload, key)))
-            # Existing bookmarks use JSON null. SQL NULL preserves an explicitly
-            # saved null input without changing the table or reinterpreting bookmarks.
-            row.parameters = (
-                null()
-                if payload.has_parameters and payload.parameters is None
-                else deepcopy(payload.parameters) if payload.has_parameters else JSONB.NULL
-            )
-            row.updated_at = now
-            session.flush()
-            execution = session.get(TaskPresetExecutionRow, row.id)
-            if execution is None:
-                execution = TaskPresetExecutionRow(preset_id=row.id)
-                session.add(execution)
-            execution.execution_options = payload.execution_options.model_dump(
-                mode="json", by_alias=True
-            )
-            saved_id = row.id
+                saved_id = self._save_inputs(session, row, payload)
         return self.get(saved_id)
+
+    @staticmethod
+    def _keeps_inputs(
+        session: Session, row: TaskPresetRow, payload: TaskPresetCreate | TaskPresetUpdate
+    ) -> bool:
+        execution = session.get(TaskPresetExecutionRow, row.id)
+        options = ExecutionOptions.model_validate(
+            {} if execution is None else execution.execution_options
+        )
+        return (
+            payload.package_hash == row.package_hash
+            and payload.has_parameters == (row.parameters is not None or row.explicit_null)
+            and payload.parameters == row.parameters
+            and payload.execution_options == options
+        )
+
+    def _save_inputs(
+        self,
+        session: Session,
+        row: TaskPresetRow | None,
+        payload: TaskPresetCreate | TaskPresetUpdate,
+    ) -> str:
+        if isinstance(payload, TaskPresetCreate):
+            package_key, workflow_key = payload.package_key, payload.workflow_key
+        else:
+            assert row is not None
+            package_key, workflow_key = row.package_key, row.workflow_key
+        lock_identity(session, "package:" + package_key)
+        pointer = session.get(PackagePointerRow, package_key)
+        if pointer is None:
+            raise ApplicationError("package_not_found", "Task is unavailable", status=404)
+        if pointer.package_hash != payload.package_hash:
+            raise ApplicationError(
+                "preset_package_changed",
+                "Task changed; review and validate inputs again",
+                status=409,
+            )
+        revision = session.get(PackageRevisionRow, (package_key, pointer.package_hash))
+        assert revision is not None
+        workflow = revision.definition["workflows"].get(workflow_key)
+        if workflow is None:
+            raise ApplicationError("workflow_not_found", "Task is unavailable", status=404)
+        resolve_agent_budgets(
+            PackageDefinition.model_validate(revision.definition),
+            workflow_key,
+            payload.execution_options,
+        )
+        if payload.has_parameters:
+            validate_preset_parameters(workflow["inputSchema"], payload.parameters)
+        now = datetime.now(UTC)
+        if row is None:
+            row = TaskPresetRow(
+                id=str(uuid4()),
+                package_key=package_key,
+                workflow_key=workflow_key,
+                created_at=now,
+            )
+            session.add(row)
+        for key in ("name", "package_hash", "is_favorite", "is_pinned"):
+            setattr(row, key, deepcopy(getattr(payload, key)))
+        # Existing bookmarks use JSON null. SQL NULL preserves an explicitly
+        # saved null input without changing the table or reinterpreting bookmarks.
+        row.parameters = (
+            null()
+            if payload.has_parameters and payload.parameters is None
+            else deepcopy(payload.parameters) if payload.has_parameters else JSONB.NULL
+        )
+        row.updated_at = now
+        session.flush()
+        execution = session.get(TaskPresetExecutionRow, row.id)
+        if execution is None:
+            execution = TaskPresetExecutionRow(preset_id=row.id)
+            session.add(execution)
+        execution.execution_options = payload.execution_options.model_dump(
+            mode="json", by_alias=True
+        )
+        return row.id
 
     def delete(self, preset_id: str) -> None:
         with self.platform.session_factory() as session, session.begin():

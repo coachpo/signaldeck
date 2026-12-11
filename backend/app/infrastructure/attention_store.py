@@ -8,7 +8,8 @@ from typing import Literal
 from sqlalchemy import or_, select
 
 from app.application.effect_projection import unknown_evidence
-from app.application.model_failure_projection import project_model_failure
+from app.application.model_failure_projection import project_run_failure
+from app.application.result_projection import run_title
 from app.domain.execution import ApplicationError, ExecutionEvidence
 from app.infrastructure.platform_models import EvidenceRow, RunRow
 from app.infrastructure.platform_store import PlatformStore
@@ -36,7 +37,8 @@ class AttentionStore:
     def __init__(self, platform: PlatformStore):
         self.platform = platform
 
-    def _items(self, snapshot_at: datetime) -> list[AttentionItem]:
+    def _items(self, snapshot_at: datetime, run_id: str | None = None) -> list[AttentionItem]:
+        """Derive current updates, reading only the facts they need from each Run."""
         unresolved = (
             select(EvidenceRow.id)
             .where(
@@ -46,63 +48,152 @@ class AttentionStore:
             )
             .exists()
         )
+        workflow = RunRow.spec["definition"]["workflows"].op("->")(
+            RunRow.spec["workflowKey"].astext
+        )
+        runs_query = select(
+            RunRow.id,
+            RunRow.status,
+            RunRow.created_at,
+            RunRow.finished_at,
+            RunRow.error_code,
+            RunRow.spec["workflowKey"].astext,
+            RunRow.spec["parameters"],
+            RunRow.spec["definition"]["metadata"]["name"],
+            workflow["name"],
+            workflow["presentation"],
+        ).where(
+            RunRow.created_at <= snapshot_at,
+            or_(RunRow.status.in_(("succeeded", "failed", "cancelled")), unresolved),
+        )
+        if run_id is not None:
+            runs_query = runs_query.where(RunRow.id == run_id)
         with self.platform.session_factory() as session:
-            runs = list(
-                session.scalars(
-                    select(RunRow).where(
-                        RunRow.created_at <= snapshot_at,
-                        or_(RunRow.status.in_(("succeeded", "failed", "cancelled")), unresolved),
-                    )
-                )
-            )
-            evidence: dict[str, list[tuple[str, dict]]] = {}
+            runs = session.execute(runs_query).all()
+            evidence: dict[str, list[dict]] = {}
             if runs:
-                for row in session.scalars(
-                    select(EvidenceRow).where(
+                payload = EvidenceRow.payload
+                for row in session.execute(
+                    select(
+                        EvidenceRow.id,
+                        EvidenceRow.run_id,
+                        payload["kind"].astext,
+                        payload["status"].astext,
+                        payload["errorCode"].astext,
+                        payload["finishedAt"].astext,
+                        payload["nodeId"].astext,
+                        payload["parentId"].astext,
+                        payload["toolId"].astext,
+                        payload["attempt"],
+                        payload["metadata"]["errorCategory"],
+                    ).where(
                         EvidenceRow.run_id.in_([run.id for run in runs]),
-                        EvidenceRow.payload["kind"].astext != "attempt",
+                        payload["kind"].astext != "attempt",
                     )
                 ):
-                    evidence.setdefault(row.run_id, []).append((row.id, row.payload))
+                    evidence.setdefault(row[1], []).append(
+                        {
+                            "id": row[0],
+                            "runId": row[1],
+                            "kind": row[2],
+                            "status": row[3],
+                            "errorCode": row[4],
+                            "finishedAt": row[5],
+                            "nodeId": row[6],
+                            "parentId": row[7],
+                            "toolId": row[8],
+                            "attempt": row[9],
+                            "metadata": {"errorCategory": row[10]},
+                        }
+                    )
             items: list[AttentionItem] = []
-            for run in runs:
-                records = sorted(evidence.get(run.id, []))
-                facts = [(eid, p.get("status"), p.get("errorCode")) for eid, p in records]
+            for (
+                identifier,
+                status,
+                created_at,
+                finished_at,
+                run_error,
+                workflow_key,
+                parameters,
+                package_name,
+                workflow_name,
+                presentation,
+            ) in runs:
+                records = sorted(evidence.get(identifier, []), key=lambda item: item["id"])
+                facts = [(item["id"], item["status"], item["errorCode"]) for item in records]
                 # An unresolved logical operation becoming confirmed changes this identity
                 # even when the Run's terminal status and ID remain unchanged.
-                identity = _identity(["run", run.id, run.status, run.finished_at, facts])
-                writes, reads = unknown_evidence(run.spec, [p for _, p in records])
-                occurred = max(
-                    [run.finished_at or run.created_at]
-                    + [_time(p.get("finishedAt"), run.created_at) for _, p in records]
+                identity = _identity(["run", identifier, status, finished_at, facts])
+                writes, reads = (
+                    unknown_evidence(
+                        session.execute(
+                            select(RunRow.spec).where(RunRow.id == identifier)
+                        ).scalar_one(),
+                        records,
+                    )
+                    if any(item["status"] == "unknown" for item in records)
+                    else ([], [])
                 )
-                category = project_model_failure(
-                    run.error_code,
-                    [ExecutionEvidence.model_validate(payload) for _, payload in records],
+                occurred = max(
+                    [finished_at or created_at]
+                    + [_time(item["finishedAt"], created_at) for item in records]
+                )
+                error_code, category = project_run_failure(
+                    status,
+                    run_error,
+                    [
+                        ExecutionEvidence.model_validate(
+                            {key: value for key, value in item.items() if value is not None}
+                        )
+                        for item in records
+                    ],
                 )
                 if occurred > snapshot_at:
                     continue
+                title_parts = {"name": workflow_name, "presentation": presentation}
+                title = run_title(
+                    {
+                        "workflowKey": workflow_key,
+                        "parameters": parameters,
+                        "definition": {
+                            "metadata": {"name": package_name},
+                            "workflows": {
+                                workflow_key: {
+                                    key: value
+                                    for key, value in title_parts.items()
+                                    if value is not None
+                                }
+                            },
+                        },
+                    }
+                )
                 items.append(
                     AttentionItem(
                         id=identity,
                         kind="run",
-                        title=self.platform._summary(run).title,
-                        status=run.status,
-                        run_id=run.id,
+                        title=title,
+                        status=status,
+                        run_id=identifier,
                         occurred_at=occurred,
                         has_unknown_effects=bool(writes),
                         has_unknown_results=bool(reads),
-                        error_code=run.error_code,
+                        error_code=error_code,
                         error_category=category,
                     )
                 )
-            for fire in session.scalars(
-                select(ScheduleFireRow).where(
-                    ScheduleFireRow.run_id.is_(None),
-                    ScheduleFireRow.status.in_(("launch_failed", "failed")),
-                    ScheduleFireRow.updated_at <= snapshot_at,
+            if run_id is not None:
+                fires = []
+            else:
+                fires = list(
+                    session.scalars(
+                        select(ScheduleFireRow).where(
+                            ScheduleFireRow.run_id.is_(None),
+                            ScheduleFireRow.status.in_(("launch_failed", "failed")),
+                            ScheduleFireRow.updated_at <= snapshot_at,
+                        )
+                    )
                 )
-            ):
+            for fire in fires:
                 items.append(
                     AttentionItem(
                         id=_identity(

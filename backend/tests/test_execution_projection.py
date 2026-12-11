@@ -216,3 +216,64 @@ def test_temporal_terminal_mapping_uses_only_observed_facts(engine_status, expec
     assert fact.status == expected_status and fact.error_code == code
     assert fact.finished_at == finished
     assert fact.output == ({"answer": "confirmed"} if expected_status == "succeeded" else None)
+
+
+@pytest.mark.parametrize(
+    "begun, call_outcome, operation_outcome",
+    [
+        (False, ("cancelled", "cancelled"), ("pending", 0)),
+        (True, ("unknown", "engine_stopped_result_unconfirmed"), ("unknown", 1)),
+    ],
+)
+def test_engine_stop_cancels_a_write_only_if_it_was_never_sent(
+    store, begun, call_outcome, operation_outcome
+):
+    run_id = create_run(store)
+    store.record_evidence_batch(
+        [
+            ExecutionEvidence(id="node", run_id=run_id, node_id="n", kind="node", status="running"),
+            ExecutionEvidence(
+                id="agent",
+                run_id=run_id,
+                node_id="n",
+                parent_id="node",
+                kind="agent",
+                status="running",
+            ),
+        ]
+    )
+    evidence = PostgresToolEvidenceStore(store.session_factory)
+
+    async def reserve_write():
+        await evidence.reserve_operation(
+            ToolOperationRecord(
+                context=ToolInvocationContext(
+                    run_id=run_id,
+                    node_id="n",
+                    invocation_id="agent",
+                    operation_id="write",
+                    deadline=datetime.now(UTC) + timedelta(seconds=30),
+                    tool_grants=("example/plugin/write",),
+                ),
+                tool_id="example/plugin/write",
+                input_digest="sha256:one",
+                arguments={"report": "once"},
+            )
+        )
+        if begun:
+            # The request may reach the plugin once its attempt is recorded.
+            await evidence.begin_attempt("write", "execute")
+
+    asyncio.run(reserve_write())
+    # A terminated Run runs no more workflow code, so no Agent closes the call.
+    fact = EngineTerminalFact(
+        status="failed", finished_at=datetime.now(UTC), error_code="engine_execution_terminated"
+    )
+    assert store.project_engine_terminal(run_id, fact)
+    call = store.get_evidence("write")
+    assert (call.status, call.error_code) == call_outcome
+    assert call.finished_at == fact.finished_at
+    assert call.metadata["engineTerminalReason"] == "engine_execution_terminated"
+    operation = asyncio.run(evidence.get_operation("write"))
+    assert (operation.status, operation.attempts) == operation_outcome
+    assert store.get_run(run_id).has_unknown_effects is begun

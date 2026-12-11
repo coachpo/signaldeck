@@ -89,7 +89,7 @@ function reportFacts(report) {
     ['研究类型', analysis.reviewType], ['研究日期', analysis.reviewDate],
   ].filter(([, value]) => typeof value === 'string' && value.length);
 }
-function financeError(status, code, method) {
+function financeError(status, code, operation) {
   const known = {
     preview_changed: '报告格式或引用内容已有变化。请重新预览，核对后再生成报告。',
     immutable_agent_report: '这份报告是任务保存的原始结果，不能更改或删除。可下载正文，或新建报告继续整理。',
@@ -98,10 +98,17 @@ function financeError(status, code, method) {
     invalid_file_encoding: '无法读取这份文件的文字。请将其另存为 UTF-8 文本后重新上传。',
     empty_file: '文件没有正文，请选择包含内容的文件。',
     slug_conflict: '已有同名内容，请换一个名称后保存。',
+    duplicate_template_name: '已有同名格式，请换一个名称后保存。',
     validation_error: '请检查名称、正文和必填信息后重试。',
   };
   if (known[code]) return known[code];
   if (status === 404) return '找不到这份内容。请从列表重新选择，或调整查询条件。';
   if (status === 401 || status === 403) return '当前无法访问报告工作区。请检查连接设置后重试。';
-  return method === 'GET' ? '报告工作区暂时无法读取。请稍后重试。' : '暂时未能确认操作结果。草稿已保留，请先查看列表确认是否已保存，再决定是否重试。';
+  if (operation === 'read') return '报告工作区暂时无法读取。请稍后重试。';
+  // The gateway rejects an upload over its body limit before Finance can answer file_too_large.
+  if (operation === 'upload' && status === 413) return known.file_too_large;
+  // A 4xx from Finance or the gateway means nothing changed; a 5xx or lost answer can follow a completed write.
+  if (status >= 400 && status < 500) return '未能保存，草稿已保留。请检查内容后重试。';
+  if (operation === 'delete') return '暂时未能确认是否已删除。请先查看列表确认，再决定是否重试。';
+  return '暂时未能确认操作结果。草稿已保留，请先查看列表确认是否已保存，再决定是否重试。';
 }

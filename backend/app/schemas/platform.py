@@ -15,7 +15,8 @@ from app.schemas.common import CamelModel
 
 
 class ManifestRequest(CamelModel):
-    manifest_source: str = Field(min_length=1, max_length=262144)
+    # The parser judges every source, including empty and oversized ones, as a diagnostic.
+    manifest_source: str
 
 
 class DiagnosticRead(CamelModel):

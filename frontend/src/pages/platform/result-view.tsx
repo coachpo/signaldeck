@@ -27,6 +27,7 @@ import { DeclaredResultSections } from "./result-sections";
 import { ResultRepeat } from "./result-repeat";
 import { ResultFreshness } from "./result-freshness";
 import { artifactPresentation } from "./result-artifact-presentation";
+import { recordedTime } from "./result-context";
 import {
   ResultValue as Value,
   ResultAttachmentView as Attachment,
@@ -230,7 +231,7 @@ function ResultContent({ result }: { result: RunResult }) {
             </Link>
           )}
           {result.origin.scheduledAt && (
-            <p className="text-sm">计划时间：{result.origin.scheduledAt}</p>
+            <p className="text-sm">计划时间：{recordedTime(result.origin.scheduledAt)}</p>
           )}
           {result.freshness.map((item, i) => (
             <ResultFreshness key={i} value={item} />

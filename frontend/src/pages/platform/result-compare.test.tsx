@@ -64,6 +64,27 @@ it("selects a known result from server history without requiring its ID to be re
   expect(router.state.location.search).toBe("?left=left&right=right");
 });
 
+it("pages through server history one page at a time", async () => {
+  const offsets: string[] = [];
+  let release = () => {};
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+    const offset = new URL(url, "http://localhost").searchParams.get("offset") ?? "";
+    offsets.push(offset);
+    if (offset !== "0") await new Promise<void>((resolve) => { release = resolve; });
+    const items = Array.from({ length: 10 }, (_, index) => ({ id: `run-${Number(offset) + index}`, title: `结果 ${Number(offset) + index + 1}`, status: "succeeded", createdAt: base.createdAt }));
+    return new Response(JSON.stringify({ items, total: 30, limit: 10, offset: Number(offset), snapshotAt: base.createdAt }), { headers: { "content-type": "application/json" } });
+  }));
+  const router = createMemoryRouter([{ path: "/runs/compare", element: <ResultComparePage /> }], { initialEntries: ["/runs/compare"] });
+  render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><RouterProvider router={router} /></QueryClientProvider>);
+  fireEvent.click(await screen.findByRole("button", { name: "下一页结果" }));
+  // The next page cannot be requested again from rows that are still on screen.
+  expect(await screen.findByText("正在读取结果记录…")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "下一页结果" })).not.toBeInTheDocument();
+  release();
+  expect(await screen.findByRole("button", { name: "将 结果 11 选为左侧" })).toBeVisible();
+  expect(offsets).toEqual(["0", "10"]);
+});
+
 it("retains an earlier source selection when equal generic sections are grouped", async () => {
   const { router } = mount({ body: null, sections: [
     { kind: "value", label: "任务结果", value: "same body" },
@@ -74,4 +95,11 @@ it("retains an earlier source selection when equal generic sections are grouped"
   expect(source).toHaveAttribute("href", "/runs/right?tab=evidence&target=right-source");
   expect(screen.getByRole("combobox", { name: "右侧确认内容" })).toHaveTextContent("任务结果");
   expect(router.state.location.search).toContain("rightSection=section:1");
+});
+
+it("shows each side's creation and completion times in local time", async () => {
+  mount();
+  const left = within(await screen.findByRole("region", { name: "左侧结果" }));
+  expect(await left.findByText(`创建：${new Date(base.createdAt).toLocaleString()} · 完成：${new Date(base.finishedAt!).toLocaleString()}`)).toBeVisible();
+  expect(screen.queryByText(new RegExp(`${base.createdAt}|${base.finishedAt}`))).not.toBeInTheDocument();
 });

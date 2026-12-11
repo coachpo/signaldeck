@@ -137,7 +137,11 @@ async def main() -> None:
         services,
         task_queue,
         workflows=[ScheduleFireWorkflow],
-        activities=[schedule_activities.launch_fire, schedule_activities.wait_run],
+        activities=[
+            schedule_activities.launch_fire,
+            schedule_activities.wait_run,
+            schedule_activities.cancel_run,
+        ],
     ):
         await asyncio.Event().wait()
 

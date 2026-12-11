@@ -1,9 +1,9 @@
 """Execution update reads and explicit read receipts; no engine dependency."""
 
-from datetime import datetime
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Query
+from pydantic import AwareDatetime
 
 from app.api.platform_dependencies import get_platform_store
 from app.infrastructure.attention_store import AttentionStore
@@ -20,7 +20,7 @@ def list_attention(
     view: Literal["all", "attention"] = "attention",
     limit: int = Query(default=25, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
-    snapshot_at: datetime | None = Query(default=None, alias="snapshotAt"),
+    snapshot_at: AwareDatetime | None = Query(default=None, alias="snapshotAt"),
 ) -> AttentionList:
     return AttentionStore(store).list(
         view=view, limit=limit, offset=offset, snapshot_at=snapshot_at

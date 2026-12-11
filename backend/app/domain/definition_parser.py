@@ -14,10 +14,16 @@ from app.domain.compiler import compile_package
 from app.domain.definitions import CompiledPackage
 from app.domain.schema_contract import Diagnostic, DomainValidationError, reject
 
+SOURCE_LIMIT_BYTES = 2_000_000
+
+
+def check_source_size(source: str) -> None:
+    if len(source.encode("utf-8")) > SOURCE_LIMIT_BYTES:
+        reject("source_limit", "$", "Package source exceeds 2 MB")
+
 
 def parse_package_source(source: str) -> CompiledPackage:
-    if len(source.encode("utf-8")) > 2_000_000:
-        reject("source_limit", "$", "Package source exceeds 2 MB")
+    check_source_size(source)
     yaml = YAML(typ="rt")
     yaml.allow_duplicate_keys = False
     data: Any = None

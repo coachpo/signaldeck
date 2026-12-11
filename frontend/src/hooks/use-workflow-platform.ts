@@ -1,4 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { ApiRequestError } from "@/lib/api-client";
 import { workflowPlatformApi as api } from "@/lib/api/workflow-platform";
 import { queryKeys } from "@/lib/query-keys";
 import type {
@@ -61,8 +62,10 @@ export function usePlatformSchedule(id?: string) {
     queryKey: keys.schedules.detail(id ?? ""),
     queryFn: () => api.schedule(id!),
     enabled: !!id,
+    // A failed read keeps the last record; once a deletion has taken effect the schedule stays gone.
     refetchInterval: (q) =>
-      q.state.data?.syncStatus === "pending" ? 1000 : q.state.data?.syncStatus === "failed" ? 5000 : false,
+      q.state.error instanceof ApiRequestError && q.state.error.status === 404 ? false
+        : q.state.data?.syncStatus === "pending" ? 1000 : q.state.data?.syncStatus === "failed" ? 5000 : false,
   });
 }
 export function useScheduleFires(id: string) {
@@ -142,18 +145,23 @@ export function usePlatformMutations() {
         api.enablePlugin(id, enabled),
       onSuccess: () => invalidate(keys.plugins.all, keys.resources.all),
     }),
+    // A schedule command can be stored, and later applied, even when its response fails, so
+    // refresh then as well; in the background, as previews wait on an engine that may be down.
     saveSchedule: useMutation({
       mutationFn: api.saveSchedule,
       onSuccess: () => invalidate(keys.schedules.all),
+      onError: () => void invalidate(keys.schedules.all),
     }),
     deleteSchedule: useMutation({
       mutationFn: api.deleteSchedule,
       onSuccess: () => invalidate(keys.schedules.all, keys.runs.all),
+      onError: () => void invalidate(keys.schedules.all),
     }),
     triggerSchedule: useMutation({
       mutationFn: ({ id, triggerId }: { id: string; triggerId: string }) =>
         api.triggerSchedule(id, triggerId),
       onSuccess: () => invalidate(keys.schedules.all, keys.runs.all),
+      onError: () => void invalidate(keys.schedules.all),
     }),
   };
 }

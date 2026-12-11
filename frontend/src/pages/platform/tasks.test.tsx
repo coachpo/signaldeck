@@ -19,6 +19,8 @@ const mocks = vi.hoisted(() => ({
   historical: undefined as ReuseInput | undefined,
   preset: undefined as TaskPreset | undefined,
   schema: undefined as JsonObject | undefined,
+  packagesError: undefined as unknown,
+  presetsError: undefined as unknown,
 }));
 vi.mock("@/lib/api/task-drafts", () => ({
   taskDraftApi: { list: async () => ({ items: [] }), get: (id: string) => mocks.getDraft(id), save: (input: unknown) => mocks.saveDraft(input), delete: async () => undefined },
@@ -30,7 +32,7 @@ vi.mock("@/hooks/use-results", () => ({
   useResultHistory: () => ({ data: { items: [] } }),
 }));
 vi.mock("@/hooks/use-workflow-platform", () => ({
-  usePackages: () => ({
+  usePackages: () => mocks.packagesError ? { data: undefined, error: mocks.packagesError, isPending: false, refetch: () => undefined } : ({
     data: {
       items: [
         {
@@ -66,7 +68,9 @@ vi.mock("@/lib/api/task-experience", () => ({
 }));
 vi.mock("@/hooks/use-task-experience", async (importOriginal) => ({
   ...await importOriginal<typeof import("@/hooks/use-task-experience")>(),
-  useTaskPresets: () => ({ data: { items: mocks.preset ? [mocks.preset] : [] } }),
+  useTaskPresets: () => mocks.presetsError
+    ? { data: undefined, error: mocks.presetsError, isPending: false, refetch: () => undefined }
+    : { data: { items: mocks.preset ? [mocks.preset] : [] } },
   useTaskReuse: () => ({ data: mocks.historical }),
   useConnectionPresets: () => ({ data: { items: [] } }),
   useTaskMutations: () => ({
@@ -103,6 +107,8 @@ beforeEach(() => {
   mocks.historical = undefined;
   mocks.preset = undefined;
   mocks.schema = undefined;
+  mocks.packagesError = undefined;
+  mocks.presetsError = undefined;
   mocks.save.mockReset().mockResolvedValue({});
   mocks.prepare.mockReset().mockResolvedValue({
     packageHash: `test-${mocks.hash}`,
@@ -142,6 +148,17 @@ it("keeps a customized task discoverable in ordinary mode", () => {
   render(<Page path="/tasks" />);
   expect(screen.getByRole("link", { name: "选择任务" })).toHaveAttribute("href", "/tasks/new?packageKey=task-form-fixture&workflowKey=capture");
   expect(screen.queryByRole("link", { name: "全部任务定义与专家制作" })).not.toBeInTheDocument();
+});
+it.each([
+  ["tasks", "packagesError", "暂无普通任务"],
+  ["saved configurations", "presetsError", "填写任务后，可以选择保存常用输入。无需先保存即可执行。"],
+] as const)("offers a retry instead of empty or unmatched lists when %s cannot be read", (_list, failed, empty) => {
+  mocks[failed] = new ApiRequestError({ status: 503, code: "unavailable", message: "Catalog unavailable", details: [] });
+  render(<Page path="/tasks" />);
+  fireEvent.change(screen.getByLabelText("搜索任务或常用配置"), { target: { value: "周报" } });
+  expect(screen.getByRole("button", { name: "重试" })).toBeVisible();
+  expect(screen.queryByText(empty)).not.toBeInTheDocument();
+  expect(screen.queryByText("没有匹配的任务或配置")).not.toBeInTheDocument();
 });
 it.each([
   [null, { type: ["string", "null"], "x-signaldeck-schema": "signaldeck.schema/2", default: "authored default" }],
@@ -345,6 +362,20 @@ it("lets an explicit binding rejection be repaired and prepared again", async ()
   expect(
     screen.queryByRole("button", { name: "使用同一请求重试" }),
   ).not.toBeInTheDocument();
+  const [pending, released] = mocks.saveDraft.mock.calls.map(([input]) => input);
+  expect(pending).toMatchObject({ revision: 0, pending: true, bindingToken: "approved" });
+  expect(released).toEqual({ ...pending, revision: 1, pending: false, bindingToken: null });
+});
+it("keeps a rejected start locked when its pending draft cannot be released", async () => {
+  mocks.launch.mockRejectedValue(new ApiRequestError({ status: 409, code: "binding_changed", message: "Connections changed", details: [] }));
+  mocks.saveDraft.mockImplementationOnce(mocks.saveDraft.getMockImplementation()!).mockRejectedValueOnce(new TypeError("Release response lost"));
+  render(<Page />);
+  await prepare();
+  fireEvent.click(screen.getByRole("button", { name: "开始任务" }));
+  await waitFor(() => expect(mocks.saveDraft).toHaveBeenCalledTimes(2));
+  await waitFor(() => expect(screen.getByRole("button", { name: "使用同一请求重试" })).toBeEnabled());
+  expect(screen.getByLabelText("标题")).toBeDisabled();
+  expect(mocks.launch).toHaveBeenCalledTimes(1);
 });
 
 it("preserves explicit false and omitted schema/2 defaults when editing and saving a preset", async () => {
@@ -408,6 +439,36 @@ it("does not send a launch if the pending draft cannot be persisted", async () =
   expect(mocks.saveDraft.mock.calls[0][0]).toEqual(mocks.saveDraft.mock.calls[1][0]);
 });
 
+it.each([
+  ["a new task", false, new ApiRequestError({ status: 422, code: "credential_input", message: "Use a connection for credentials", details: [] })],
+  ["a draft changed in another window", true, new ApiRequestError({ status: 409, code: "draft_conflict", message: "Draft changed", details: [] })],
+])("keeps the unsaved input of %s when its start is refused before a run is requested", async (_task, stored, refusal) => {
+  const id = `refused-${mocks.hash}`;
+  if (stored) mocks.getDraft.mockResolvedValue({
+    id, revision: 1, name: "共享草稿", packageKey: "task-form-fixture", workflowKey: "capture", packageHash: `test-${mocks.hash}`,
+    sourceRunId: null, hasParameters: true, parameters: { title: "其他窗口的标题", text: "其他窗口的原文" }, jsonText: null,
+    launchId: "other-window-launch", pending: false, bindingToken: null, needsRevalidation: false,
+    workflow: { name: "保存原文", inputSchema: { type: "object", properties: { title: { type: "string", title: "标题" }, text: { type: "string", title: "原文" } }, required: ["title", "text"] } },
+  });
+  mocks.saveDraft.mockRejectedValue(refusal);
+  const path = stored ? `/tasks/new?draftId=${id}` : undefined;
+  const first = render(<Page path={path} />);
+  await screen.findByLabelText("标题");
+  await prepare();
+  fireEvent.click(screen.getByRole("button", { name: "开始任务" }));
+  await waitFor(() => expect(screen.getByRole("button", { name: "核对连接与本次设置" })).toBeEnabled());
+  expect(screen.getByLabelText("标题")).toBeEnabled();
+  expect(mocks.launch).not.toHaveBeenCalled();
+  first.unmount();
+  render(<Page path={path} />);
+  expect(await screen.findByLabelText("标题")).toHaveValue("不变的标题");
+  expect(screen.getByLabelText("原文")).toHaveValue("原始内容");
+  expect(screen.getByLabelText("标题")).toBeEnabled();
+  const refresh = new Event("beforeunload", { cancelable: true });
+  window.dispatchEvent(refresh);
+  expect(refresh.defaultPrevented).toBe(true);
+});
+
 it("restores an unfinished draft with its frozen schema and saves invalid text without launching", async () => {
   mocks.getDraft.mockResolvedValue({
     id: `unfinished-${mocks.hash}`, revision: 3, name: "继续填写", packageKey: "task-form-fixture", workflowKey: "capture", packageHash: "old-revision",
@@ -469,6 +530,115 @@ it("keeps a resumed unsaved draft locked while the launch response is still pend
   await waitFor(() => expect(screen.getByLabelText("Current route").textContent).toBe("/runs/resumed-result"));
 });
 
+it.each([
+  ["saved", undefined, undefined],
+  ["saved and started", "开始任务", "/runs/saved-draft-run"],
+  ["saved and deleted", "删除草稿", "/tasks"],
+])("opens a separate clean task after a draft is %s", async (_state, action, route) => {
+  mocks.launch.mockResolvedValue({ id: "saved-draft-run" });
+  const first = render(<Page />);
+  await prepare();
+  fireEvent.change(screen.getByLabelText("草稿名称"), { target: { value: "周五继续填写" } });
+  fireEvent.click(screen.getByRole("button", { name: "保存草稿" }));
+  await waitFor(() => expect(screen.getByLabelText("Current route").textContent).toContain("?draftId="));
+  const saved = mocks.saveDraft.mock.calls[0][0];
+  if (action) {
+    await waitFor(() => expect(screen.getByRole("button", { name: action })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: action }));
+    await waitFor(() => expect(screen.getByLabelText("Current route").textContent).toBe(route));
+  }
+  first.unmount();
+  render(<Page />);
+  expect(screen.getByLabelText("标题")).toHaveValue("");
+  expect(screen.getByLabelText("草稿名称")).toHaveValue("");
+  expect(screen.queryByRole("button", { name: "删除草稿" })).not.toBeInTheDocument();
+  await prepare();
+  fireEvent.click(screen.getByRole("button", { name: "开始任务" }));
+  await waitFor(() => expect(mocks.launch).toHaveBeenCalledTimes(action === "开始任务" ? 2 : 1));
+  const restarted = mocks.saveDraft.mock.calls.at(-1)![0];
+  expect(restarted).toMatchObject({ revision: 0, pending: true });
+  expect(restarted.id).not.toBe(saved.id);
+  expect(mocks.launch.mock.calls.at(-1)![0].launchId).not.toBe(saved.launchId);
+});
+
+it.each([
+  ["rejected", new ApiRequestError({ status: 409, code: "binding_changed", message: "Connections changed", details: [] }), "开始任务"],
+  ["unconfirmed", new TypeError("Network response lost"), "使用同一请求重试"],
+])("opens a separate clean task after a start that was %s succeeds on the next attempt", async (_state, failure, next) => {
+  mocks.launch.mockRejectedValueOnce(failure).mockResolvedValueOnce({ id: "second-attempt-run" });
+  const first = render(<Page />);
+  await prepare();
+  fireEvent.click(screen.getByRole("button", { name: "开始任务" }));
+  await waitFor(() => expect(mocks.launch).toHaveBeenCalledTimes(1));
+  await waitFor(() => expect(screen.getByRole("button", { name: next })).toBeEnabled());
+  fireEvent.click(screen.getByRole("button", { name: next }));
+  await waitFor(() => expect(screen.getByLabelText("Current route").textContent).toBe("/runs/second-attempt-run"));
+  first.unmount();
+  render(<Page />);
+  expect(screen.getByLabelText("标题")).toBeEnabled();
+  expect(screen.getByLabelText("标题")).toHaveValue("");
+  expect(screen.queryByRole("button", { name: "使用同一请求重试" })).not.toBeInTheDocument();
+  const refresh = new Event("beforeunload", { cancelable: true });
+  window.dispatchEvent(refresh);
+  expect(refresh.defaultPrevented).toBe(false);
+});
+
+it("keeps a rejected start's input with its draft and opens the next new task clean", async () => {
+  mocks.launch.mockRejectedValue(new ApiRequestError({ status: 409, code: "binding_changed", message: "Connections changed", details: [] }));
+  const first = render(<Page />);
+  await prepare();
+  fireEvent.click(screen.getByRole("button", { name: "开始任务" }));
+  await waitFor(() => expect(screen.getByRole("button", { name: "核对连接与本次设置" })).toBeEnabled());
+  fireEvent.change(screen.getByLabelText("标题"), { target: { value: "核对后修改的标题" } });
+  const draftPath = screen.getByLabelText("Current route").textContent!;
+  expect(draftPath).toContain("?draftId=");
+  first.unmount();
+  const fresh = render(<Page />);
+  expect(screen.getByLabelText("标题")).toHaveValue("");
+  expect(screen.queryByRole("button", { name: "删除草稿" })).not.toBeInTheDocument();
+  fresh.unmount();
+  render(<Page path={draftPath} />);
+  expect(await screen.findByLabelText("标题")).toHaveValue("核对后修改的标题");
+});
+
+it("saves a conflicting draft as a separate task and reopens the other window's draft unchanged", async () => {
+  const id = `shared-${mocks.hash}`;
+  const shared = {
+    id, revision: 1, name: "共享草稿", packageKey: "task-form-fixture", workflowKey: "capture", packageHash: `test-${mocks.hash}`,
+    sourceRunId: null, hasParameters: true, parameters: { title: "其他窗口的标题", text: "其他窗口的原文" }, jsonText: null,
+    launchId: "shared-launch", pending: false, bindingToken: null, needsRevalidation: false,
+    workflow: { name: "保存原文", inputSchema: { type: "object", properties: { title: { type: "string", title: "标题" }, text: { type: "string", title: "原文" } }, required: ["title", "text"] } },
+  };
+  const server = new Map<string, unknown>([[id, shared]]);
+  mocks.getDraft.mockImplementation(async (draftId: string) => server.get(draftId));
+  mocks.saveDraft.mockImplementation(async (input) => {
+    if (input.id === id) throw new ApiRequestError({ status: 409, code: "draft_conflict", message: "Draft changed", details: [] });
+    const saved = { ...shared, ...input, revision: input.revision + 1 };
+    server.set(input.id, saved);
+    return saved;
+  });
+  mocks.launch.mockReturnValue(new Promise(() => undefined));
+  const first = render(<Page path={`/tasks/new?draftId=${id}`} />);
+  fireEvent.change(await screen.findByLabelText("标题"), { target: { value: "本窗口的标题" } });
+  fireEvent.click(screen.getByRole("button", { name: "保存草稿" }));
+  fireEvent.click(await screen.findByRole("button", { name: "另存为新草稿" }));
+  await waitFor(() => expect(mocks.saveDraft).toHaveBeenCalledTimes(2));
+  const copy = mocks.saveDraft.mock.calls[1][0];
+  expect(copy).toMatchObject({ revision: 0, parameters: { title: "本窗口的标题", text: "其他窗口的原文" } });
+  expect(copy.id).not.toBe(id);
+  expect(copy.launchId).not.toBe("shared-launch");
+  await waitFor(() => expect(screen.getByLabelText("Current route").textContent).toBe(`/tasks/new?draftId=${copy.id}`));
+  await waitFor(() => expect(screen.getByRole("button", { name: "开始任务" })).toBeEnabled());
+  fireEvent.click(screen.getByRole("button", { name: "开始任务" }));
+  await waitFor(() => expect(mocks.launch).toHaveBeenCalledTimes(1));
+  expect(mocks.launch.mock.calls[0][0].launchId).toBe(copy.launchId);
+  first.unmount();
+  render(<Page path={`/tasks/new?draftId=${id}`} />);
+  expect(await screen.findByLabelText("标题")).toHaveValue("其他窗口的标题");
+  fireEvent.click(screen.getByRole("button", { name: "保存草稿" }));
+  await waitFor(() => expect(mocks.saveDraft.mock.calls.at(-1)![0]).toMatchObject({ id, revision: 1, launchId: "shared-launch" }));
+});
+
 it.each(["object", "array", "string", "integer", "number", "boolean", "null"])(
   "keeps a %s input task discoverable from its catalog action",
   (type) => {
@@ -482,3 +652,44 @@ it.each(["object", "array", "string", "integer", "number", "boolean", "null"])(
     );
   },
 );
+it.each([
+  [{ hasParameters: false, parameters: null, validationStatus: "not_applicable" }, "仅收藏任务，不含输入", true],
+  [{ hasParameters: true, parameters: null, validationStatus: "valid" }, "已保存输入", true],
+  [{ hasParameters: true, parameters: { title: "x" }, validationStatus: "unavailable" }, "对应的任务已不可用，可以删除此配置。", false],
+] as const)("tells what a saved entry holds before it is opened (%j)", (entry, label, opens) => {
+  mocks.preset = {
+    id: `entry-${mocks.hash}`, name: "早间配置", packageKey: "task-form-fixture", workflowKey: "capture",
+    packageHash: `test-${mocks.hash}`, isFavorite: true, isPinned: false, currentPackageHash: `test-${mocks.hash}`,
+    needsRevalidation: false, validationErrors: [], ...entry,
+  };
+  render(<Page path="/tasks" />);
+  expect(screen.getByText(label)).toBeVisible();
+  expect(screen.queryByRole("link", { name: "早间配置" }) !== null).toBe(opens);
+  expect(screen.getByRole("button", { name: "删除配置" })).toBeEnabled();
+});
+it.each([
+  [{ hasParameters: false, parameters: null, validationStatus: "not_applicable" }, false],
+  [{ hasParameters: true, parameters: { title: "x", text: "y" }, validationStatus: "valid" }, true],
+] as const)("asks to re-check inputs after a task update only for entries with saved inputs (%j)", (entry, recheck) => {
+  mocks.preset = {
+    id: `updated-${mocks.hash}`, name: "早间配置", packageKey: "task-form-fixture", workflowKey: "capture",
+    packageHash: "earlier-revision", isFavorite: true, isPinned: false, currentPackageHash: `test-${mocks.hash}`,
+    needsRevalidation: true, validationErrors: [], ...entry,
+  };
+  render(<Page path="/tasks" />);
+  expect(screen.getByRole("link", { name: "早间配置" })).toBeVisible();
+  expect(screen.queryByText("定义已更新，使用前重新核对输入。") !== null).toBe(recheck);
+});
+it.each([
+  [{ hasParameters: false, parameters: null, validationStatus: "not_applicable" }, false],
+  [{ hasParameters: true, parameters: { title: "x", text: "y" }, validationStatus: "valid" }, true],
+] as const)("says inputs were kept from an earlier task version only when the entry saved inputs (%j)", (entry, kept) => {
+  mocks.preset = {
+    id: `opened-${mocks.hash}`, name: "早间配置", packageKey: "task-form-fixture", workflowKey: "capture",
+    packageHash: "earlier-revision", isFavorite: true, isPinned: false, currentPackageHash: `test-${mocks.hash}`,
+    needsRevalidation: true, validationErrors: [], ...entry,
+  };
+  render(<Page path={`/tasks/new?presetId=${mocks.preset.id}`} />);
+  expect(screen.getByText("保存常用输入或收藏任务（可选）")).toBeVisible();
+  expect(screen.queryByText("该配置来自较早的任务版本。所有输入已保留，请检查本次信息后再开始。") !== null).toBe(kept);
+});

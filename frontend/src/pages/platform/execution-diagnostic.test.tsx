@@ -58,3 +58,20 @@ it.each([
   expect(screen.getByText(new RegExp(message))).toBeVisible();
   expect(screen.queryByText(/账户余额/)).not.toBeInTheDocument();
 });
+it.each([
+  ["tool_unavailable", "所需服务尚未登记或启用"],
+  ["schedule_definition_invalid", "补齐或修正业务信息"],
+  ["budget_agent_unavailable", "请恢复工作流默认设置"],
+  ["schedule_launch_timed_out", "立即执行"],
+  ["schedule_launch_cancelled", "立即执行"],
+  ["schedule_launch_failed", "立即执行"],
+] as const)("gives a recovery step when a scheduled task could not start (%s)", (code, recovery) => {
+  render(<ExecutionDiagnostic code={code} hasRun={false} />);
+  expect(screen.getByText(new RegExp(recovery))).toBeVisible();
+  expect(screen.queryByText(new RegExp(`具体原因未知|执行过程|${code}`))).not.toBeInTheDocument();
+});
+it("does not point to an execution record when a task never started", () => {
+  render(<ExecutionDiagnostic code="launch_reason_not_mapped" hasRun={false} />);
+  expect(screen.getByText(/请核对任务配置与服务状态/)).toBeVisible();
+  expect(screen.queryByText(/执行过程|launch_reason_not_mapped/)).not.toBeInTheDocument();
+});

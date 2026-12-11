@@ -48,6 +48,13 @@ const drafts = new Map<
   }
 >();
 registerRetainedWork(() => [...drafts.values()].some((draft) => draft.changed || draft.uncertain));
+// A form is held under the key it was opened with ('new', preset or source run)
+// and, once its URL moves to ?draftId=, under the draft id; an unresolved launch
+// stays under the first so reopening that task keeps the lock. After the server
+// draft is saved, released, started or deleted, drop every key that holds it.
+function forgetDraft(serverId: string) {
+  for (const [key, entry] of drafts) if (entry.serverId === serverId) drafts.delete(key);
+}
 export function TaskForm({
   formKey,
   packageKey,
@@ -176,9 +183,9 @@ export function TaskForm({
   async function persistDraft(asCopy = false) {
     try {
       setError(null);
-      const savedDraft = await draftMutations.save.mutateAsync({ ...draftPayload(), ...(asCopy ? { id: randomUUID(), revision: 0 } : {}) });
-      const next = { ...draft, serverId: savedDraft.id, serverRevision: savedDraft.revision, name, changed: false };
-      setDraft(next); drafts.set(draftKey, next);
+      const savedDraft = await draftMutations.save.mutateAsync({ ...draftPayload(), ...(asCopy ? { id: randomUUID(), revision: 0, launchId: randomUUID() } : {}) });
+      const next = { ...draft, serverId: savedDraft.id, serverRevision: savedDraft.revision, launchId: savedDraft.launchId, name, changed: false };
+      setDraft(next); forgetDraft(draft.serverId!);
       setDraftChanged(false); setDraftNotice("草稿已保存，可以关闭页面后继续填写。");
       navigate(`/tasks/new?draftId=${encodeURIComponent(savedDraft.id)}`, { replace: true, state: { taskFormKey: formKey, taskFormContext: `${packageKey}/${workflowKey}` } });
     } catch (e) { setError(e); }
@@ -186,7 +193,7 @@ export function TaskForm({
   async function deleteDraft() {
     try {
       await draftMutations.remove.mutateAsync({ id: draft.serverId!, revision: draft.serverRevision! });
-      drafts.delete(draftKey); navigate("/tasks");
+      forgetDraft(draft.serverId!); navigate("/tasks");
     } catch (e) { setError(e); }
   }
   async function launch() {
@@ -221,7 +228,7 @@ export function TaskForm({
           launchId: draft.launchId,
           bindingToken: checked.bindingToken,
         });
-        drafts.delete(draftKey);
+        forgetDraft(receipt.id);
         navigate(`/runs/${encodeURIComponent(run.id)}`);
         void draftMutations.remove.mutateAsync({ id: receipt.id, revision: receipt.revision }).catch(() => undefined);
       } catch (e) {
@@ -235,7 +242,9 @@ export function TaskForm({
           }
           setUncertain(false);
           setDraft(rejected);
-          drafts.set(draftKey, rejected);
+          forgetDraft(draft.serverId!);
+          // Without a receipt this attempt saved nothing, so the input lives only here.
+          if (!receipt) drafts.set(draftKey, rejected);
           void preparation.refetch();
         }
         setError(e);
@@ -297,7 +306,7 @@ export function TaskForm({
             沿用原结果的任务版本。可以调整输入，新数据会重新获取。
           </p>
         )}
-        {preset?.needsRevalidation && (
+        {preset?.hasParameters && preset.needsRevalidation && (
           <p role="alert">
             该配置来自较早的任务版本。所有输入已保留，请检查本次信息后再开始。
           </p>

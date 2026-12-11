@@ -159,6 +159,111 @@ def test_slow_tool_catalog_keeps_the_deterministic_agent_heartbeating(
     asyncio.run(scenario())
 
 
+def test_worker_sigkill_during_read_tool_call_reads_again_after_restart(database_url, tmp_path):
+    import subprocess
+    import sys
+
+    async def scenario():
+        engine = create_engine(database_url)
+        artifacts = ArtifactStore(tmp_path / "artifacts", inline_threshold=1024)
+        store = PlatformStore(sessionmaker(engine, expire_on_commit=False), artifacts=artifacts)
+        store.initialize()
+        backend = Path(__file__).resolve().parents[1]
+        source = tmp_path / "source"
+        shutil.copytree(
+            backend / "app", source / "app", ignore=shutil.ignore_patterns("__pycache__")
+        )
+        for name in ["pyproject.toml", "uv.lock", "README.md", "VERSION"]:
+            shutil.copyfile(backend / name, source / name)
+        bundle = CoreArtifactStore(tmp_path / "core", source).publish()
+        events, held = [], asyncio.Event()
+        cli = os.environ.get("TEMPORAL_CLI", "/tmp/sd-temporal-bin/temporal")
+        async with (
+            await WorkflowEnvironment.start_local(
+                dev_server_existing_path=cli,
+                data_converter=create_data_converter(artifacts),
+                plugins=[PydanticAIPlugin()],
+            ) as environment,
+            tool_server(events, network=True, gates={"HELD": held}) as endpoint,
+        ):
+            spec = make_spec(
+                {"a": {"uses": "shared", "inputMapping": mapping("HELD", {"value": 1})}},
+                deadline=120,
+            ).model_copy(update={"core_artifact": bundle.digest})
+            spec.plugin_releases[0]["endpoint"] = endpoint
+            store.create_run(spec, spec.run_id)
+            env = dict(
+                os.environ,
+                DATABASE_URL=database_url,
+                SIGNALDECK_ARTIFACT_DIR=str(artifacts.root),
+                SIGNALDECK_CORE_ARTIFACT_DIR=str(tmp_path / "core"),
+                SIGNALDECK_CORE_ENV_DIR=str(tmp_path / "environments"),
+                TEMPORAL_ADDRESS=environment.client.service_client.config.target_host,
+                SIGNALDECK_RUNTIME_MODE="test",
+                LOGFIRE_SEND_TO_LOGFIRE="false",
+            )
+            log = (tmp_path / "worker.log").open("w")
+
+            def start():
+                return subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-m",
+                        "app.workers.artifact_worker",
+                        "--digest",
+                        bundle.digest,
+                    ],
+                    cwd=backend,
+                    env=env,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                )
+
+            def started():
+                return [tag for kind, tag, _ in events if kind == "start"].count("HELD")
+
+            process = start()
+            try:
+                handle = await environment.client.start_workflow(
+                    "SignalDeckWorkflow",
+                    spec.model_dump(mode="json", by_alias=True),
+                    id=spec.run_id,
+                    task_queue=task_queue(bundle.digest),
+                )
+                async with asyncio.timeout(65):
+                    while started() < 1:
+                        assert process.poll() is None, (tmp_path / "worker.log").read_text()
+                        await asyncio.sleep(0.05)
+                # The worker dies while the read is in flight, before it records an outcome.
+                process.kill()
+                process.wait()
+                held.set()
+                process = start()
+                result = await asyncio.wait_for(handle.result(), 65)
+                assert result["status"] == "succeeded", store.get_run(spec.run_id)
+                assert started() == 2
+                detail = store.get_run(spec.run_id)
+                assert all(e.status != "running" for e in detail.evidence)
+                attempts = sorted(
+                    (e for e in detail.evidence if e.kind == "attempt"), key=lambda e: e.attempt
+                )
+                assert [(e.status, e.error_code) for e in attempts] == [
+                    ("unknown", "worker_interrupted"),
+                    ("succeeded", None),
+                ]
+            finally:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+                log.close()
+        engine.dispose()
+
+    asyncio.run(scenario())
+
+
 def test_worker_sigkill_reuses_confirmed_model_tool_and_sibling_across_readme_publication(
     database_url, tmp_path
 ):

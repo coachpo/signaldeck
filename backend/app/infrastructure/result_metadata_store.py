@@ -62,7 +62,7 @@ class ResultMetadataStore:
             next(
                 (
                     item
-                    for item in AttentionStore(self.platform)._items(datetime.now(UTC))
+                    for item in AttentionStore(self.platform)._items(datetime.now(UTC), run_id)
                     if item.run_id == run_id
                 ),
                 None,

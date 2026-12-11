@@ -10,6 +10,7 @@ from temporalio.testing import WorkflowEnvironment
 
 from app.infrastructure.artifact_store import ArtifactStore
 from app.infrastructure.platform_store import PlatformStore
+from app.infrastructure.resource_limiter import PostgresResourceLimiter
 from app.infrastructure.temporal_payloads import create_data_converter
 from app.infrastructure.temporal_services import TemporalServices
 from app.workers.durable_worker import create_worker
@@ -214,6 +215,68 @@ def test_parent_cancellation_stops_parallel_model_tool_activities(database_url, 
                 assert len(tools) == 2 and all(e.status == "unknown" for e in tools)
                 assert len(calls) == 1
                 assert not any(tag == "B" for _, tag, _ in events)
+        engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_cancel_while_a_tool_waits_for_its_permit_closes_the_call_as_never_sent(
+    database_url, tmp_path
+):
+    async def scenario():
+        engine = create_engine(database_url)
+        artifacts = ArtifactStore(tmp_path / "artifacts")
+        store = PlatformStore(sessionmaker(engine, expire_on_commit=False), artifacts=artifacts)
+        store.initialize()
+        store.save_resource("model", "model", {}, {"apiKey": "permit-cancel-model-key"})
+        holder = PostgresResourceLimiter(store.session_factory)
+        holder.initialize()
+        events, calls = [], []
+        async with (
+            await WorkflowEnvironment.start_local(
+                dev_server_existing_path=os.environ.get(
+                    "TEMPORAL_CLI", "/tmp/sd-temporal-bin/temporal"
+                ),
+                data_converter=create_data_converter(artifacts),
+                plugins=[PydanticAIPlugin()],
+            ) as environment,
+            tool_server(events) as transport,
+            model_server(calls) as url,
+        ):
+            services = TemporalServices(
+                store, artifacts, lambda spec: transport, CORE, lambda: None
+            )
+            async with await create_worker(environment.client, services, "permit-cancel"):
+                for kind in ["deterministic", "model"]:
+                    spec = make_spec(kind=kind, model_url=url, model_store=store)
+                    store.create_run(spec, spec.run_id)
+                    # Another caller holds the plugin's only permit for the whole Run.
+                    async with holder.acquire(
+                        {"plugin:example/probe": {"maxConcurrentCalls": 1}},
+                        "holder-" + kind,
+                        spec.deadline,
+                    ):
+                        handle = await environment.client.start_workflow(
+                            "SignalDeckWorkflow",
+                            spec.model_dump(mode="json", by_alias=True),
+                            id=spec.run_id,
+                            task_queue="permit-cancel",
+                        )
+                        async with asyncio.timeout(15):
+                            while not any(
+                                e.kind == "tool" and e.status == "pending"
+                                for e in store.get_run(spec.run_id).evidence
+                            ):
+                                await asyncio.sleep(0.05)
+                        await handle.cancel()
+                        result = await asyncio.wait_for(handle.result(), timeout=15)
+                    assert result["status"] == "cancelled"
+                    detail = store.get_run(spec.run_id)
+                    (call,) = [e for e in detail.evidence if e.kind == "tool"]
+                    assert call.status == "cancelled" and call.finished_at is not None
+                    assert not any(e.parent_id == call.id for e in detail.evidence)
+                    assert not detail.has_unknown_effects and not detail.has_unknown_results
+                assert events == []
         engine.dispose()
 
     asyncio.run(scenario())

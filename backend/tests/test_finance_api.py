@@ -441,6 +441,36 @@ def test_report_upload_validation(
     assert response.json()["code"] == expected_code
 
 
+@pytest.mark.parametrize("stem", ["研究报告", "Quarterly Review"])
+def test_report_upload_without_slug_creates_each_file_with_an_ascii_slug(
+    client: TestClient, stem: str
+) -> None:
+    uploads = [
+        client.post(
+            "/api/reports/upload",
+            files={"file": (f"{stem}.md", "# 研究\n".encode(), "text/markdown")},
+        )
+        for _ in range(2)
+    ]
+    assert [response.status_code for response in uploads] == [201, 201]
+    first, second = (response.json() for response in uploads)
+    assert first["name"] == stem
+    assert first["slug"] != second["slug"]
+    for report in (first, second):
+        assert re.fullmatch(r"[a-z0-9_]+", report["slug"])
+        download = client.get(f"/api/reports/{report['slug']}/download")
+        assert download.text == "# 研究\n"
+        assert download.headers["content-disposition"] == (
+            f'attachment; filename="{report["slug"]}.md"'
+        )
+
+    file = {"file": (f"{stem}.md", b"# Body", "text/markdown")}
+    invalid = client.post("/api/reports/upload", files=file, data={"slug": "研究"})
+    assert (invalid.status_code, invalid.json()["code"]) == (400, "invalid_slug")
+    taken = client.post("/api/reports/upload", files=file, data={"slug": first["slug"]})
+    assert (taken.status_code, taken.json()["code"]) == (409, "slug_conflict")
+
+
 def test_report_compile_normalizes_declared_metadata(client: TestClient) -> None:
     template = create_template(client, name="Weekly Review", content="# Weekly")
 

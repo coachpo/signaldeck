@@ -49,7 +49,7 @@ presentation:
 
 `inputHints` 只能指向字符串字段：`ref` 为 `workflow.input.<字段路径>` 且不可重复，`control` 为 `text` 或 `textarea`，可选 `placeholder` 不超过 2000 字符。表单按 hint 数组顺序排列字段：以完整路径匹配，嵌套组按其首个后代 hint 排序，未声明的字段保持原相对顺序；排序不改变提交参数。
 
-运行标题 `title` 为 `{kind: input, ref}`（引用已声明的字符串输入）或 `{kind: static, text}`（1–200 字符）。有效标题去除两端空白并截取 300 字符；为空或未声明时依次取冻结的 Workflow `name`、包 `metadata.name` 和 workflow key。历史列表按标题搜索和排序时与结果读取使用同一选择，不从未声明的 title、question 等输入字段推断标题；搜索另匹配 Run 与任务标识及已保存输出，见[产品说明](product.md#runs)。
+运行标题 `title` 为 `{kind: input, ref}`（引用已声明的字符串输入）或 `{kind: static, text}`（1–200 字符）。有效标题去除两端空白并截取 300 字符；为空或未声明时依次取冻结的 Workflow `name`、包 `metadata.name` 和 workflow key。历史列表按标题搜索和排序时与结果读取使用同一选择，不从未声明的 title、question 等输入字段推断标题；其余搜索范围见[产品说明](product.md#runs)。
 
 ## 结果选择器
 
@@ -73,9 +73,9 @@ v1 的每个 `link` 分节选择该节点、该工具最近一次成功的调用
 
 ## 独立数据导入与分发
 
-`POST /api/workflow-packages/import` 接受 `{sources: [{name?, manifestSource}], mode}`：字段和上限见[导入 schema](../backend/app/schemas/package_import.py)及[路由](../backend/app/api/platform_packages.py)，`mode` 为 `missing_only`（缺省）或 `update`。响应的 `items[]` 逐项给出 `name`、`packageKey`、`status`（`created`、`preserved`、`updated` 或 `error`）和源码诊断；一项失败不影响其他项，HTTP 200 不表示每项都成功。导入与编辑器保存使用相同的解析、编译、规范化源码和不可变修订检查。
+`POST /api/workflow-packages/import` 接受 `{sources: [{name?, manifestSource}], mode}`：字段和上限见[导入 schema](../backend/app/schemas/package_import.py)及[路由](../backend/app/api/platform_packages.py)，`mode` 为 `missing_only`（缺省）或 `update`。响应的 `items[]` 逐项给出 `name`、`packageKey`、`status`（`created`、`preserved`、`updated` 或 `error`）和源码诊断；一项失败不影响其他项，HTTP 200 不表示每项都成功。每个源码及其规范化后的存储形式按 UTF-8 都不超过 2 MB，超出的项报 `source_limit`，编辑器检查与保存使用同一上限；整个请求还受[网关请求体上限](operations.md#配置与持久化)约束，大量或较大的源码需分批导入。导入与编辑器保存使用相同的解析、编译、规范化源码和不可变修订检查；规范化把 `-0.0` 写作 `0.0`，把绝对值不小于 1e16 的浮点数写作等值整数，使 PostgreSQL 读回的定义保持同一内容 hash。
 
-`PlatformStore.import_package` 与普通保存锁定同一 package key，在事务内判断指针：`missing_only` 对已有 key 直接返回 `preserved`，与操作者保存并发时也不覆盖其修订；`update` 按普通保存推进当前指针。同一内容 hash 不新增修订，已存修订与之不一致时该项报 `revision_conflict`。这把锁不是基于预期修订的冲突检测，`update` 不提供保留保证。
+`PlatformStore.import_package` 与普通保存锁定同一 package key，在事务内判断指针：`missing_only` 对已有 key 直接返回 `preserved`，与操作者保存并发时也不覆盖其修订；`update` 按普通保存推进当前指针。同一内容 hash 不新增修订，修订冲突按[写入身份与冲突](data-model.md#写入身份与冲突)判断。这把锁不是基于预期修订的冲突检测，`update` 不提供保留保证。
 
 `SIGNALDECK_WORKFLOW_DATA_DIR` 未设置或为空时不导入；设置后，API 进程启动时以 `missing_only` 逐个导入该目录顶层的 `*.yaml`、`*.yml`。目录缺失或为空时正常启动，坏文件不阻止其他包或 API。启动导入结果只保存在该进程的 `app.state.workflow_imports`，需要逐项诊断时使用导入 API。已有 key 不随重启升级，需要显式 `update` 导入或普通保存。
 

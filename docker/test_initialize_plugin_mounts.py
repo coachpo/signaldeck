@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 from initialize_plugin_mounts import merge_mounts
@@ -58,6 +59,33 @@ class MountInitializationTests(unittest.TestCase):
             path.write_text(json.dumps(registry()))
             subprocess.run(command, env=env, check=True, capture_output=True)
             self.assertEqual(json.loads(path.read_text()), registry())
+
+    def test_unusable_descriptor_names_the_reason(self):
+        import initialize_plugin_mounts
+
+        descriptor = {
+            "pluginId": "signaldeck/finance",
+            "artifactDigest": "sha256:" + "c" * 64,
+            "pageUrl": "http://localhost:8091/",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            env = {
+                "SIGNALDECK_PLUGINS": "finance",
+                "SIGNALDECK_PLUGIN_MOUNTS_FILE": str(Path(directory) / "plugin-mounts.json"),
+            }
+            with (
+                unittest.mock.patch.dict(os.environ, env),
+                unittest.mock.patch.object(
+                    initialize_plugin_mounts, "request", lambda url: descriptor
+                ),
+                self.assertRaises(SystemExit) as stopped,
+            ):
+                initialize_plugin_mounts.main()
+        self.assertEqual(
+            str(stopped.exception),
+            "Plugin mounts not prepared: "
+            "ValueError: Built descriptor does not expose its immutable mount",
+        )
 
 
 if __name__ == "__main__":

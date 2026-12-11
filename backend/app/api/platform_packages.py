@@ -6,11 +6,10 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Depends
 
 from app.api.platform_dependencies import get_launch_service, get_platform_store
-from app.application.definitions import save_definition
+from app.application.definitions import compile_definition, save_definition
 from app.application.launch import LaunchService
 from app.application.package_import import import_source
 from app.application.task_preparation import prepare_task
-from app.domain.definition_parser import parse_package_source
 from app.domain.execution import ApplicationError, RunSummary
 from app.domain.schema_contract import DomainValidationError
 from app.infrastructure.platform_store import PlatformStore
@@ -70,7 +69,7 @@ def import_packages(payload: PackageImportRequest, store: Store) -> PackageImpor
 @router.post("/validate-manifest", response_model=ValidationRead)
 def validate_manifest(payload: ManifestRequest) -> ValidationRead:
     try:
-        compiled = parse_package_source(payload.manifest_source)
+        compiled = compile_definition(payload.manifest_source).compiled
     except DomainValidationError as exc:
         return ValidationRead(
             diagnostics=[DiagnosticRead(**asdict(item)) for item in exc.diagnostics]

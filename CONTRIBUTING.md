@@ -258,7 +258,7 @@ Backend pytest 的数据库 fixture 依次使用 `TEST_DATABASE_URL`、`DATABASE
 
 ## 检查、测试与构建
 
-以下门禁与 [CI](.github/workflows/ci.yml) 一致，按受影响范围运行；只改文档时核对链接并运行 `git diff --check`。完整 backend `pytest` 需要上文的数据库与 Temporal CLI；`tests/test_notes_browser.py` 还会构建插件 UI 并用 Playwright Chromium 打开页面，因此先安装前端依赖和 Chromium。
+以下门禁与 [CI](.github/workflows/ci.yml) 一致，按受影响范围运行；只改文档时核对链接并运行 `git diff --check`。完整 backend `pytest` 需要上文的数据库与 Temporal CLI；`tests/test_notes_browser.py` 和 `tests/test_finance_page.py` 还会构建插件 UI 并用 Playwright Chromium 打开页面，因此先安装前端依赖和 Chromium。
 
 ```bash
 (cd backend && uv run ruff check app tests)

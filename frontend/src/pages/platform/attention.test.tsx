@@ -26,3 +26,15 @@ it("keeps viewed unknown operations actionable and provides no-Run fire navigati
   expect(screen.getByRole("link", { name: "核实执行过程" })).toBeVisible();
   expect(patches).toEqual([{ expectedRevision: 0, isRead: true }]);
 });
+it("explains a failed scheduled start without pointing to an execution record", async () => {
+  const fire = { occurredAt: "2026-09-10T09:00:00Z", errorCategory: null, kind: "fire", title: "安排未能启动", status: "launch_failed",
+    runId: null, scheduleId: "s1", hasUnknownEffects: false, isRead: false, revision: 0 };
+  vi.stubGlobal("fetch", vi.fn(async () => response({ items: [
+    { ...fire, id: "f1", triggerId: "fire-1", errorCode: "budget_agent_unavailable" },
+    { ...fire, id: "f2", triggerId: "fire-2", errorCode: "launch_reason_not_mapped" },
+  ], total: 2, limit: 25, offset: 0, snapshotAt: "2026-09-10T10:00:00Z", historyScope: "all_current_records" })));
+  render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><MemoryRouter><AttentionPage /></MemoryRouter></QueryClientProvider>);
+  expect(await screen.findByText(/请恢复工作流默认设置/)).toBeVisible();
+  expect(screen.getByText(/请核对任务配置与服务状态/)).toBeVisible();
+  expect(screen.queryByText(/执行过程|budget_agent_unavailable|launch_reason_not_mapped/)).not.toBeInTheDocument();
+});

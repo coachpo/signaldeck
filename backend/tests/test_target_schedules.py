@@ -2,6 +2,8 @@
 
 import asyncio
 import os
+import threading
+import time
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -13,15 +15,16 @@ from pydantic_ai.durable_exec.temporal import PydanticAIPlugin
 from sqlalchemy import create_engine, delete, event
 from sqlalchemy.orm import sessionmaker
 from temporalio import workflow
+from temporalio.activity import ActivityCancellationDetails
 from temporalio.client import ScheduleBackfill, ScheduleOverlapPolicy, WorkflowExecutionStatus
 from temporalio.service import RPCError, RPCStatusCode
-from temporalio.testing import WorkflowEnvironment
+from temporalio.testing import ActivityEnvironment, WorkflowEnvironment
 from temporalio.worker import UnsandboxedWorkflowRunner, Worker
 
 from app.application.dispatch import AdmissionRejected, CommandDispatcher
 from app.application.launch import LaunchService
 from app.domain.compiler import compile_package
-from app.domain.execution import ApplicationError
+from app.domain.execution import ApplicationError, LaunchOrigin
 from app.domain.schedules import ScheduleDefinition, ScheduleFireRecord
 from app.domain.tool_contracts import PluginRelease, ToolDefinition, tool_contract_digest
 from app.infrastructure.artifact_store import ArtifactStore
@@ -177,7 +180,7 @@ def worker(client, store, core=CORE):
         client,
         task_queue=task_queue(core),
         workflows=[ControlledRun, ScheduleFireWorkflow],
-        activities=[activities.launch_fire, activities.wait_run],
+        activities=[activities.launch_fire, activities.wait_run, activities.cancel_run],
         workflow_runner=UnsandboxedWorkflowRunner(),
     )
 
@@ -460,6 +463,423 @@ def test_accepted_fire_retains_later_launch_failure(stores):
             assert all(fire.engine_run_id and fire.engine_workflow_id for fire in fires)
 
     asyncio.run(scenario())
+
+
+def test_ended_fire_wait_attempt_never_stops_its_run(stores):
+    async def scenario():
+        store, schedules, _ = stores
+        async with stack(stores) as (client, service):
+            record = await service.save(definition())
+            launches = LaunchService(store, StaticCore())
+            activities = TemporalScheduleActivities(
+                launches, store, TemporalRunEngine(client, StaticCore()), schedules
+            )
+            now = datetime.now(UTC)
+            run_id = launches.launch(
+                "scheduled",
+                "slow",
+                {},
+                launch_id="schedule-fire:interrupted",
+                origin=LaunchOrigin(
+                    kind="schedule",
+                    schedule_id=record.id,
+                    trigger_id="interrupted",
+                    scheduled_at=now,
+                ),
+            ).id
+            schedules.fires.record(
+                ScheduleFireRecord(
+                    trigger_id="interrupted",
+                    schedule_id=record.id,
+                    scheduled_at=now,
+                    engine_workflow_id="fire-interrupted",
+                    engine_run_id="engine-interrupted",
+                    status="pending",
+                    updated_at=now,
+                )
+            )
+            schedules.fires.launched("interrupted", run_id)
+            # Lease loss, pause, reset, heartbeat errors, worker shutdown and even the fire's
+            # own cancel end only this attempt; the fire workflow decides about the Run.
+            for details, worker_shutdown in [
+                (ActivityCancellationDetails(not_found=True), False),
+                (ActivityCancellationDetails(timed_out=True), False),
+                (ActivityCancellationDetails(paused=True), False),
+                (ActivityCancellationDetails(reset=True), False),
+                (None, False),
+                (ActivityCancellationDetails(worker_shutdown=True), True),
+                (ActivityCancellationDetails(cancel_requested=True), False),
+            ]:
+                environment, waiting = ActivityEnvironment(), asyncio.Event()
+                environment.on_heartbeat = lambda *_, waiting=waiting: waiting.set()
+                attempt = asyncio.create_task(environment.run(activities.wait_run, run_id))
+                await asyncio.wait_for(waiting.wait(), 15)
+                if worker_shutdown:
+                    environment.worker_shutdown()
+                environment.cancel(cancellation_details=details)
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(attempt, 15)
+                description = await client.get_workflow_handle(run_id).describe()
+                assert description.status == WorkflowExecutionStatus.RUNNING
+                assert store.get_run(run_id).cancel_requested_at is None
+                assert schedules.list_fires(record.id)[0].status == "launched"
+            await release(client, run_id)
+            await asyncio.wait_for(ActivityEnvironment().run(activities.wait_run, run_id), 15)
+            assert schedules.list_fires(record.id)[0].status == "succeeded"
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("wait", ["running", "paused"])
+def test_cancelled_fire_requests_its_run_cancel_whether_or_not_it_is_waiting(stores, wait):
+    from temporalio.api.common.v1 import WorkflowExecution
+    from temporalio.api.enums.v1 import PendingActivityState
+    from temporalio.api.workflowservice.v1 import PauseActivityRequest
+    from temporalio.client import WorkflowFailureError
+
+    async def scenario():
+        store, schedules, _ = stores
+        async with stack(stores) as (client, service):
+            record = await service.save(definition())
+            handle = await client.start_workflow(
+                "ScheduleFireWorkflow",
+                {
+                    "scheduleId": record.id,
+                    "definition": definition().model_dump(mode="json", by_alias=True),
+                },
+                id="cancelled-fire-" + wait,
+                task_queue=task_queue(CORE),
+            )
+
+            async def wait_activity(state):
+                pending = (await handle.describe()).raw_description.pending_activities
+                return any(
+                    item.activity_type.name == "wait_scheduled_run" and item.state == state
+                    for item in pending
+                )
+
+            await until(lambda: wait_activity(PendingActivityState.PENDING_ACTIVITY_STATE_STARTED))
+            run_id = schedules.list_fires(record.id)[0].run_id
+            if wait == "paused":
+                # An operator pause leaves no running attempt to observe the fire's cancel.
+                await client.workflow_service.pause_activity(
+                    PauseActivityRequest(
+                        namespace=client.namespace,
+                        execution=WorkflowExecution(workflow_id=handle.id),
+                        identity="test",
+                        id="2",
+                        reason="test",
+                    )
+                )
+                await until(
+                    lambda: wait_activity(PendingActivityState.PENDING_ACTIVITY_STATE_PAUSED), 30
+                )
+            await handle.cancel()
+            with pytest.raises(WorkflowFailureError):
+                await asyncio.wait_for(handle.result(), 60)
+            assert (await handle.describe()).status == WorkflowExecutionStatus.CANCELED
+            run = await client.get_workflow_handle(run_id).describe()
+            assert run.status == WorkflowExecutionStatus.CANCELED
+            assert store.get_run(run_id).cancel_requested_at is not None
+            assert schedules.list_fires(record.id)[0].status == "cancelled"
+            assert store.pending_commands() == []
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("ending", ["failed", "silent"])
+def test_cancelled_fire_stops_its_run_whatever_ends_the_wait_in_flight(stores, ending):
+    from temporalio import activity
+    from temporalio.client import WorkflowFailureError
+    from temporalio.exceptions import ApplicationError as TemporalApplicationError
+
+    async def scenario():
+        store, schedules, artifacts = stores
+        async with await server(artifacts) as environment:
+            client = environment.client
+            engine = TemporalRunEngine(client, StaticCore())
+            activities = TemporalScheduleActivities(
+                LaunchService(store, StaticCore()), store, engine, schedules
+            )
+            delivered = asyncio.Event()
+
+            @activity.defn(name="wait_scheduled_run")
+            async def wait_in_flight(run_id: str) -> None:
+                await CommandDispatcher(store, engine).dispatch_start(run_id)
+                delivered.set()
+                if ending == "silent":
+                    # A worker cut off from the engine: no heartbeat, so no cancel, arrives.
+                    await asyncio.Event().wait()
+                try:
+                    while True:
+                        activity.heartbeat()
+                        await asyncio.sleep(0.2)
+                except asyncio.CancelledError:
+                    # A storage or engine error ends the attempt instead of the cancel.
+                    raise TemporalApplicationError(
+                        "unavailable", type="scheduled_run_unavailable"
+                    ) from None
+
+            async with Worker(
+                client,
+                task_queue=task_queue(CORE),
+                workflows=[ControlledRun, ScheduleFireWorkflow],
+                activities=[activities.launch_fire, wait_in_flight, activities.cancel_run],
+                workflow_runner=UnsandboxedWorkflowRunner(),
+            ):
+                service = TemporalScheduleService(client, schedules, task_queue(CORE))
+                record = await service.save(definition())
+                handle = await client.start_workflow(
+                    "ScheduleFireWorkflow",
+                    {
+                        "scheduleId": record.id,
+                        "definition": definition().model_dump(mode="json", by_alias=True),
+                    },
+                    id="interrupted-wait-" + ending,
+                    task_queue=task_queue(CORE),
+                )
+                await asyncio.wait_for(delivered.wait(), 30)
+                run_id = schedules.list_fires(record.id)[0].run_id
+                await handle.cancel()
+                with pytest.raises(WorkflowFailureError):
+                    await asyncio.wait_for(handle.result(), 60)
+                assert (await handle.describe()).status == WorkflowExecutionStatus.CANCELED
+                run = await client.get_workflow_handle(run_id).describe()
+                assert run.status == WorkflowExecutionStatus.CANCELED
+                assert store.get_run(run_id).cancel_requested_at is not None
+                assert schedules.list_fires(record.id)[0].status == "cancelled"
+
+    asyncio.run(scenario())
+
+
+def test_fire_cancelled_while_launching_stops_the_run_it_launched(stores):
+    from temporalio.api.enums.v1 import EventType
+    from temporalio.client import WorkflowFailureError
+
+    async def scenario():
+        store, schedules, artifacts = stores
+        launches = LaunchService(store, StaticCore())
+        launch = launches.launch
+        entered, proceed = threading.Event(), threading.Event()
+
+        def slow_launch(*args, **kwargs):
+            # The attempt keeps validating and storing after the fire's cancel arrives.
+            entered.set()
+            assert proceed.wait(30)
+            return launch(*args, **kwargs)
+
+        launches.launch = slow_launch
+        async with await server(artifacts) as environment:
+            client = environment.client
+            activities = TemporalScheduleActivities(
+                launches, store, TemporalRunEngine(client, StaticCore()), schedules
+            )
+            async with Worker(
+                client,
+                task_queue=task_queue(CORE),
+                workflows=[ControlledRun, ScheduleFireWorkflow],
+                activities=[activities.launch_fire, activities.wait_run, activities.cancel_run],
+                workflow_runner=UnsandboxedWorkflowRunner(),
+            ):
+                service = TemporalScheduleService(client, schedules, task_queue(CORE))
+                record = await service.save(definition())
+                handle = await client.start_workflow(
+                    "ScheduleFireWorkflow",
+                    {
+                        "scheduleId": record.id,
+                        "definition": definition().model_dump(mode="json", by_alias=True),
+                    },
+                    id="cancelled-launch",
+                    task_queue=task_queue(CORE),
+                )
+                assert await asyncio.to_thread(entered.wait, 30)
+                await handle.cancel()
+
+                async def events():
+                    return [event async for event in handle.fetch_history_events()]
+
+                async def cancel_reached_launch():
+                    return any(
+                        event.event_type == EventType.EVENT_TYPE_ACTIVITY_TASK_CANCEL_REQUESTED
+                        for event in await events()
+                    )
+
+                await until(cancel_reached_launch)
+                await asyncio.sleep(1)
+                # The fire still waits for the launch attempt instead of cleaning up early.
+                assert (await handle.describe()).status == WorkflowExecutionStatus.RUNNING
+                assert not any(
+                    event.activity_task_scheduled_event_attributes.activity_type.name
+                    == "cancel_scheduled_run"
+                    for event in await events()
+                )
+                proceed.set()
+                with pytest.raises(WorkflowFailureError):
+                    await asyncio.wait_for(handle.result(), 60)
+                assert (await handle.describe()).status == WorkflowExecutionStatus.CANCELED
+
+                async def launched():
+                    return bool(store.list_runs())
+
+                await until(launched)
+                (run,) = store.list_runs()
+                assert store.get_run(run.id).cancel_requested_at is not None
+                engine_run = await client.get_workflow_handle(run.id).describe()
+                assert engine_run.status == WorkflowExecutionStatus.CANCELED
+                fire = schedules.list_fires(record.id)[0]
+                assert (fire.run_id, fire.status) == (run.id, "cancelled")
+                assert store.pending_commands() == []
+
+    asyncio.run(scenario())
+
+
+def fire_identity(schedule_id, trigger_id, scheduled_at):
+    return {
+        "triggerId": trigger_id,
+        "scheduleId": schedule_id,
+        "scheduledAt": scheduled_at.isoformat(),
+        "engineWorkflowId": "fire-" + trigger_id,
+        "engineRunId": "engine-" + trigger_id,
+    }
+
+
+def test_fire_cleanup_ends_without_an_engine_run_to_stop(stores):
+    store, schedules, _ = stores
+    record = schedules.save(definition(), "cleanup-schedule")
+    launches = LaunchService(store, StaticCore())
+    # The engine is never reached: nothing was launched, or the start was rejected.
+    activities = TemporalScheduleActivities(launches, store, None, schedules)
+    now = datetime.now(UTC)
+    fires = {
+        trigger_id: fire_identity(record.id, trigger_id, now)
+        for trigger_id in ("unrecorded", "never-launched", "rejected")
+    }
+    for trigger_id in ("never-launched", "rejected"):
+        activities._record(fires[trigger_id])
+    run_id = launches.launch(
+        "scheduled",
+        "slow",
+        {},
+        launch_id="schedule-fire:rejected",
+        origin=LaunchOrigin(
+            kind="schedule", schedule_id=record.id, trigger_id="rejected", scheduled_at=now
+        ),
+    ).id
+    store.reject_run_admission("start:" + run_id, "core_artifact_unavailable")
+
+    async def scenario():
+        for fire in fires.values():
+            await asyncio.wait_for(ActivityEnvironment().run(activities.cancel_run, fire), 15)
+
+    asyncio.run(scenario())
+    recorded = {fire.trigger_id: fire for fire in schedules.list_fires(record.id)}
+    for trigger_id in ("unrecorded", "never-launched"):
+        fire = recorded[trigger_id]
+        assert (fire.status, fire.error_code, fire.run_id) == (
+            "launch_failed",
+            "schedule_launch_cancelled",
+            None,
+        )
+    assert (recorded["rejected"].run_id, recorded["rejected"].status) == (run_id, "failed")
+    assert recorded["rejected"].error_code == "core_artifact_unavailable"
+    assert store.get_run(run_id).status == "failed"
+
+
+@pytest.mark.parametrize("stall", ["recording", "launching"])
+def test_launch_attempt_outliving_its_cancelled_fire_leaves_no_run_running(stores, stall):
+    from temporalio.exceptions import ApplicationError as TemporalApplicationError
+
+    store, schedules, _ = stores
+    configured = definition()
+    record = schedules.save(configured, "late-launch-schedule")
+    launches = LaunchService(store, StaticCore())
+    entered, proceed = threading.Event(), threading.Event()
+
+    def stalled(call):
+        calls = []
+
+        def wrapper(*args, **kwargs):
+            calls.append(args)
+            if len(calls) == 1:
+                # A stalled database call keeps the attempt running past its activity timeout.
+                entered.set()
+                assert proceed.wait(30)
+            return call(*args, **kwargs)
+
+        return wrapper
+
+    if stall == "recording":
+        schedules.requested_time = stalled(schedules.requested_time)
+    else:
+        launches.launch = stalled(launches.launch)
+    activities = TemporalScheduleActivities(launches, store, None, schedules)
+    fire = fire_identity(record.id, "late", datetime.now(UTC))
+
+    async def scenario():
+        attempt = asyncio.create_task(
+            ActivityEnvironment().run(
+                activities.launch_fire,
+                {**fire, "definition": configured.model_dump(mode="json", by_alias=True)},
+            )
+        )
+        assert await asyncio.to_thread(entered.wait, 30)
+        # Temporal already gave up on the attempt; the cancelled fire cleans up and closes.
+        await asyncio.wait_for(ActivityEnvironment().run(activities.cancel_run, fire), 15)
+        proceed.set()
+        with pytest.raises(TemporalApplicationError):
+            await asyncio.wait_for(attempt, 15)
+
+    asyncio.run(scenario())
+    (closed,) = schedules.list_fires(record.id)
+    assert (closed.status, closed.error_code, closed.run_id) == (
+        "launch_failed",
+        "schedule_launch_cancelled",
+        None,
+    )
+    if stall == "recording":
+        # The attempt found its fire ended before it launched anything.
+        assert store.list_runs() == []
+    else:
+        # The Run committed meanwhile is stopped: the dispatcher starts and then cancels it.
+        (run,) = store.list_runs()
+        assert store.get_run(run.id).cancel_requested_at is not None
+        assert {command.id for command in store.pending_commands()} == {
+            "start:" + run.id,
+            "cancel:" + run.id,
+        }
+
+
+def test_repeated_fire_cleanup_stops_a_late_run_and_ends(stores):
+    store, schedules, _ = stores
+    record = schedules.save(definition(), "repeated-cleanup-schedule")
+    launches = LaunchService(store, StaticCore())
+    activities = TemporalScheduleActivities(launches, store, None, schedules)
+    now = datetime.now(UTC)
+    fire = fire_identity(record.id, "repeated", now)
+
+    async def cleanup():
+        await asyncio.wait_for(ActivityEnvironment().run(activities.cancel_run, fire), 15)
+
+    asyncio.run(cleanup())
+    # A late attempt committed its Run after the fire ended and stopped before cancelling it.
+    run_id = launches.launch(
+        "scheduled",
+        "slow",
+        {},
+        launch_id="schedule-fire:repeated",
+        origin=LaunchOrigin(
+            kind="schedule", schedule_id=record.id, trigger_id="repeated", scheduled_at=now
+        ),
+    ).id
+    # Temporal retries the cleanup whose first attempt timed out after it ended the fire.
+    asyncio.run(cleanup())
+    (closed,) = schedules.list_fires(record.id)
+    assert (closed.status, closed.error_code, closed.run_id) == (
+        "launch_failed",
+        "schedule_launch_cancelled",
+        None,
+    )
+    assert store.get_run(run_id).cancel_requested_at is not None
 
 
 @pytest.mark.parametrize("policy", ["skip", "buffer_one"])
@@ -800,6 +1220,55 @@ def test_schedule_follows_core_upgrade_while_started_fires_keep_their_core(store
                 assert await current.reconcile() == {"synchronized": 1, "failed": 0}
                 assert await current.reconcile() == {"synchronized": 0, "failed": 0}
                 await current.delete(record.id)
+
+    asyncio.run(scenario())
+
+
+def test_fire_launch_keeps_worker_event_loop_responsive(stores, monkeypatch):
+    store, schedules, _ = stores
+    configured = definition()
+    saved = schedules.save(configured, "responsive-schedule")
+    launches = LaunchService(store, StaticCore())
+    activities = TemporalScheduleActivities(launches, store, None, schedules)
+    launch = launches.launch
+
+    def slow_launch(*args, **kwargs):
+        # Release validation and Core verification can take seconds on a busy host.
+        time.sleep(1)
+        return launch(*args, **kwargs)
+
+    monkeypatch.setattr(launches, "launch", slow_launch)
+
+    async def scenario():
+        gaps, last = [], time.monotonic()
+
+        async def ticker():
+            nonlocal last
+            while True:
+                await asyncio.sleep(0.05)
+                now = time.monotonic()
+                gaps.append(now - last)
+                last = now
+
+        ticking = asyncio.create_task(ticker())
+        try:
+            launched = await ActivityEnvironment().run(
+                activities.launch_fire,
+                {
+                    "scheduleId": saved.id,
+                    "triggerId": "responsive-trigger",
+                    "scheduledAt": datetime.now(UTC).isoformat(),
+                    "engineWorkflowId": "responsive-fire",
+                    "engineRunId": "responsive-engine-run",
+                    "definition": configured.model_dump(mode="json", by_alias=True),
+                },
+            )
+            gaps.append(time.monotonic() - last)
+        finally:
+            ticking.cancel()
+        assert store.get_run(launched["runId"]) is not None
+        # Other activities on the worker keep heartbeating while a fire launches.
+        assert max(gaps) < 0.5
 
     asyncio.run(scenario())
 

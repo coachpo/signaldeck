@@ -144,7 +144,7 @@ async def upload_report(
     if filename.lower().endswith(".md"):
         filename = filename[:-3]
 
-    resolved_slug = slug.strip() if slug and slug.strip() else filename
+    resolved_slug = slug.strip() if slug and slug.strip() else None
 
     parsed_tags = [t.strip() for t in tags.split(",") if t.strip()] if tags else []
 

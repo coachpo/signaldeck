@@ -6,7 +6,7 @@ import { ConfirmDeleteDialog } from "@/components/shared/confirm-delete-dialog";
 import { InventoryStatePanel } from "@/components/shared/inventory-state-panel";
 import { WorkspacePageShell } from "@/components/shared/workspace-page-shell";
 import { PageContextBar } from "@/components/shared/page-context-bar";
-import { usePackage, usePlatformMutations, usePlugins, useResources } from "@/hooks/use-workflow-platform";
+import { usePackage, usePackages, usePlatformMutations, usePlugins, useResources } from "@/hooks/use-workflow-platform";
 import { useUnsavedWork } from "@/hooks/use-unsaved-work";
 import { parseDefinition, updateSource } from "@/lib/platform-authoring/package-source";
 import { authoringDiagnostic, newPackageSource, objectValue, stepLabels, workflowLabel } from "@/lib/platform-authoring/package-authoring";
@@ -39,12 +39,16 @@ function PackageEditor({ pkg }: { pkg?: WorkflowPackage }) {
   const [validation, setValidation] = useState<{ source: string; result: ValidationResult } | null>(null);
   const [importError, setImportError] = useState("");
   const [replacement, setReplacement] = useState<string | null>(null);
+  const [existingName, setExistingName] = useState<string | null>(null);
+  const [checking, setChecking] = useState(false);
+  const [checkError, setCheckError] = useState<unknown>(null);
   const importRef = useRef<HTMLInputElement>(null);
   const saveNavigation = useRef(false);
   const navigate = useNavigate();
   const mutations = usePlatformMutations();
   const resources = useResources();
   const plugins = usePlugins();
+  const packages = usePackages();
   const dirty = source !== savedSource;
   const blocker = useBlocker(() => dirty && !saveNavigation.current);
   useUnsavedWork(dirty);
@@ -76,15 +80,31 @@ function PackageEditor({ pkg }: { pkg?: WorkflowPackage }) {
     const result = await mutations.validate.mutateAsync(source);
     setValidation({ source, result });
   }
-  async function save() {
+  async function save(replacing = false) {
+    setCheckError(null);
     const result = await mutations.validate.mutateAsync(source);
     setValidation({ source, result });
     if (result.diagnostics.length || !result.definition || !result.plans) return;
+    if (!pkg && !replacing) {
+      // A new workflow saves under the identity its file carries, which may already be in use;
+      // without a list read for this save, saving could silently update that workflow.
+      const key = result.definition.metadata.key;
+      setChecking(true);
+      try {
+        const existing = (await packages.refetch({ throwOnError: true })).data?.items.find((item) => item.key === key);
+        if (existing) { setExistingName(existing.name); return; }
+      } catch (error) {
+        setCheckError(error);
+        return;
+      } finally {
+        setChecking(false);
+      }
+    }
     const saved = await mutations.savePackage.mutateAsync({ source, key: pkg?.key });
     setSource(saved.source); setSavedSource(saved.source); drafts.delete(draftKey);
     if (!pkg) { saveNavigation.current = true; navigate(`/workflow-packages/${encodeURIComponent(saved.key)}`); }
   }
-  const busy = mutations.validate.isPending || mutations.savePackage.isPending;
+  const busy = mutations.validate.isPending || checking || mutations.savePackage.isPending;
   async function readImport(file: File) {
     setImportError("");
     try {
@@ -105,11 +125,12 @@ function PackageEditor({ pkg }: { pkg?: WorkflowPackage }) {
       const link = document.createElement("a"); link.href = url; link.download = `${definition?.metadata.name || "工作流"}.yaml`; link.click(); setTimeout(() => URL.revokeObjectURL(url), 0);
     }}>导出工作流</Button>
     <Button variant="outline" disabled={busy} onClick={() => void validate().catch(() => {})}>{mutations.validate.isPending ? "正在检查…" : "检查工作流"}</Button>
-    <Button disabled={busy} onClick={() => void save().catch(() => {})}>{mutations.savePackage.isPending ? "正在保存…" : "保存工作流"}</Button>
+    <Button disabled={busy} onClick={() => void save().catch(() => {})}>{checking || mutations.savePackage.isPending ? "正在保存…" : "保存工作流"}</Button>
     {pkg && <Button asChild variant="outline"><Link to={`/workflow-packages/${encodeURIComponent(pkg.key)}/run`}>开始任务</Link></Button>}
   </div>} />}>
     <div className="flex flex-col gap-4">
       <RequestError error={mutations.validate.error || mutations.savePackage.error} />
+      <RequestError error={checkError} retry={() => void save().catch(() => {})} />
       <RequestError error={resources.error || plugins.error} retry={() => { void resources.refetch(); void plugins.refetch(); }} />
       {importError && <p role="alert" className="text-sm text-destructive">{importError}</p>}
       {pkg && savedSource && savedSource !== pkg.source && dirty && <InventoryStatePanel tone="warning" title="工作流已有更新" description="这里保留了你尚未保存的草稿。保存前请检查内容，避免覆盖其他页面中的更改。" />}
@@ -123,6 +144,7 @@ function PackageEditor({ pkg }: { pkg?: WorkflowPackage }) {
         <TabsContent value="structure" forceMount className="data-[state=inactive]:hidden"><fieldset disabled={busy}><PackageStructure source={source} onChange={setSource} catalog={catalog} selected={selection} onSelect={setSelection} /></fieldset></TabsContent>
         <TabsContent value="graph">{plans && definition ? <div className="flex flex-col gap-4">{Object.values(plans).map((plan) => <DependencyGraph key={plan.workflowKey} plan={plan} name={workflowLabel(definition, plan.workflowKey)} nodeLabels={stepLabels(definition, plan.workflowKey)} onSelect={(key) => { setSelection(["workflows", plan.workflowKey, "nodes", key]); setTab("structure"); }} />)}</div> : <InventoryStatePanel title="检查工作流后查看步骤关系" description="每次修改步骤或信息来源后重新检查，就能看到最新的先后顺序。" action={<Button disabled={busy} onClick={() => void validate().catch(() => {})}>检查工作流</Button>} />}</TabsContent>
       </Tabs>
+      <ConfirmDeleteDialog open={existingName !== null} title="保存会更新已有工作流" description={`${existingName ? `导入的内容对应已有的工作流「${existingName}」。` : "导入的内容对应一个已有的工作流。"}保存后，新任务和之后的自动执行都会使用这份内容；已有结果不变。`} confirmLabel="更新已有工作流" onOpenChange={(open) => { if (!open) setExistingName(null); }} onConfirm={() => { setExistingName(null); void save(true).catch(() => {}); }} />
       <ConfirmDeleteDialog open={replacement !== null} title="用导入内容替换当前草稿？" description="当前尚未保存的更改将被替换。检查并保存后才会用于新任务；历史结果不变。保存后的导出保留设置与正文，不保留文件注释和原排版。" confirmLabel="替换当前草稿" onOpenChange={(open) => { if (!open) setReplacement(null); }} onConfirm={() => { if (replacement !== null) { setSource(pkg ? updateSource(replacement, ["metadata", "key"], pkg.key) : replacement); setSelection([]); setTab("structure"); setValidation(null); setReplacement(null); } }} />
     </div>
   </WorkspacePageShell>;

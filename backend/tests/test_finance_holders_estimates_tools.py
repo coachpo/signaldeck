@@ -135,7 +135,7 @@ def test_tools_round_trip_through_real_mcp_with_symbol_grants(database_url):
                         await session.initialize()
                         release = (await session.list_tools()).meta["signaldeck/release"]
                         for module in (holder_tools, estimate_tools):
-                            context = {**invocation(module.TOOL_ID), **grant("MSFT")}
+                            context = {**invocation(module.TOOL_ID), **grant(" msft")}
                             meta = {"signaldeck/release": release, "signaldeck/context": context}
                             called = await session.call_tool(
                                 module.TOOL_ID, {"symbol": "MSFT"}, meta=meta

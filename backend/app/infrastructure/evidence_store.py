@@ -9,7 +9,7 @@ from copy import deepcopy
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import func, select, text
+from sqlalchemy import func, or_, select, text
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -122,23 +122,54 @@ class PostgresToolEvidenceStore:
             row = session.get(OperationRow, operation_id)
             return None if row is None else self._decode_operation(row.payload)
 
-    async def count_execute_attempts(self, operation_id: str) -> int:
-        return await asyncio.to_thread(self._count_execute_attempts, operation_id)
+    async def count_execute_attempts(
+        self, operation_id: str, *, excluding_codes: frozenset[str] = frozenset()
+    ) -> int:
+        return await asyncio.to_thread(self._count_execute_attempts, operation_id, excluding_codes)
 
-    def _count_execute_attempts(self, operation_id: str) -> int:
-        with self.session_factory() as session:
-            return (
-                session.scalar(
-                    select(func.count())
-                    .select_from(EvidenceRow)
-                    .where(
-                        EvidenceRow.parent_id == operation_id,
-                        EvidenceRow.payload["kind"].as_string() == "attempt",
-                        EvidenceRow.payload["metadata"]["networkKind"].as_string() == "execute",
-                    )
-                )
-                or 0
+    def _count_execute_attempts(self, operation_id: str, excluding_codes: frozenset[str]) -> int:
+        query = (
+            select(func.count())
+            .select_from(EvidenceRow)
+            .where(
+                EvidenceRow.parent_id == operation_id,
+                EvidenceRow.payload["kind"].as_string() == "attempt",
+                EvidenceRow.payload["metadata"]["networkKind"].as_string() == "execute",
             )
+        )
+        if excluding_codes:
+            code = EvidenceRow.payload["errorCode"].as_string()
+            query = query.where(or_(code.is_(None), code.not_in(excluding_codes)))
+        with self.session_factory() as session:
+            return session.scalar(query) or 0
+
+    async def close_interrupted_attempts(self, operation_id: str, through_attempt: int) -> None:
+        await asyncio.to_thread(self._close_interrupted_attempts, operation_id, through_attempt)
+
+    def _close_interrupted_attempts(self, operation_id: str, through_attempt: int) -> None:
+        with self.session_factory() as session, session.begin():
+            lock_identity(session, "evidence:" + operation_id)
+            running = session.scalars(
+                select(EvidenceRow).where(
+                    EvidenceRow.parent_id == operation_id,
+                    EvidenceRow.payload["kind"].as_string() == "attempt",
+                    EvidenceRow.payload["status"].as_string() == "running",
+                    EvidenceRow.payload["attempt"].as_integer() <= through_attempt,
+                )
+            ).all()
+            for row in running:
+                evidence = ExecutionEvidence.model_validate(row.payload)
+                save_evidence(
+                    session,
+                    evidence.model_copy(
+                        update={
+                            "status": "unknown",
+                            "error_code": "worker_interrupted",
+                            "finished_at": datetime.now(UTC),
+                        }
+                    ),
+                    self.artifacts,
+                )
 
     async def reserve_operation(self, operation: ToolOperationRecord) -> bool:
         return await asyncio.to_thread(self._reserve_operation, operation)
@@ -198,6 +229,14 @@ class PostgresToolEvidenceStore:
                     "Successful operation cannot be attempted",
                     status=409,
                 )
+            evidence = session.get(EvidenceRow, operation_id)
+            assert evidence is not None
+            if evidence.payload["status"] == "cancelled":
+                # The call was closed as never sent when its Agent or Run ended; a delivery that
+                # outlived them must not send it now.
+                raise ApplicationError(
+                    "operation_cancelled", "Cancelled operation cannot be attempted", status=409
+                )
             attempt = operation.attempts + 1
             row.payload = self._encode_operation(
                 operation.model_copy(update={"attempts": attempt, "status": "unknown"})
@@ -229,8 +268,6 @@ class PostgresToolEvidenceStore:
                 ),
                 self.artifacts,
             )
-            evidence = session.get(EvidenceRow, operation_id)
-            assert evidence is not None
             evidence.payload = {**evidence.payload, "status": "unknown"}
             return attempt
 

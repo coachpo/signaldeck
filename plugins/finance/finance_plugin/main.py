@@ -43,6 +43,7 @@ from .research_tools import execute as execute_research
 from .research_tools import handles as handles_research
 from .runtime_reports import REPORT_LOOKUP_TOOL_SPEC
 from .schemas.report import ReportRead
+from .symbol_grants import require_granted
 
 
 def create_app(database_url=None, quote_provider=None, *, settings: FinanceSettings | None = None):
@@ -196,17 +197,12 @@ def create_app(database_url=None, quote_provider=None, *, settings: FinanceSetti
 
             return journal.write(invocation["operationId"], name, arguments, effect)
         if name != "signaldeck/finance/reports_lookup":
-            binding = invocation.get("resourceBindings", {}).get("finance-market-data", {})
-            allowed = binding.get("allowedSymbols")
-            if not isinstance(allowed, list) or "finance-market-data" not in invocation.get(
-                "resourceGrants", []
-            ):
-                raise ValueError("finance_resource_not_granted")
-            requested = arguments.get(
-                "symbols", [arguments["symbol"]] if "symbol" in arguments else []
+            # Market-wide news passes symbols: null and names no symbol.
+            require_granted(
+                invocation,
+                arguments.get("symbols")
+                or ([arguments["symbol"]] if "symbol" in arguments else []),
             )
-            if any(symbol.upper() not in allowed for symbol in requested):
-                raise ValueError("finance_symbol_not_granted")
         if name == HOLDERS_TOOL_ID:
             return execute_holders(arguments, context)
         if name == ESTIMATES_TOOL_ID:

@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { useQuery, useMutation, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useQuery, useMutation, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import type { Preparation } from "@/lib/types/task-experience";
 import { queryKeys } from "@/lib/query-keys";
 import { registerRetainedWork } from "@/lib/retained-work";
@@ -48,12 +48,14 @@ export function usePendingResultRerun(runId: string) {
     },
   };
 }
-export function useResultHistory(query: string) {
+/** With `keepPrevious`, the last rows stay readable while a changed query loads (`isPlaceholderData`). */
+export function useResultHistory(query: string, { keepPrevious = false } = {}) {
   return useQuery({
     queryKey: queryKeys.platform.runs.history(
       Object.fromEntries(new URLSearchParams(query)),
     ),
     queryFn: () => resultsApi.history(query),
+    placeholderData: keepPrevious ? keepPreviousData : undefined,
     refetchInterval: (q) =>
       q.state.data?.items.some(isRunActive) ? 1000 : false,
   });

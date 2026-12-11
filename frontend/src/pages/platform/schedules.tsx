@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useUnsavedWork } from "@/hooks/use-unsaved-work";
-import { scheduleDrafts, scheduleTriggerDrafts, scheduleConfigKey } from "./schedule-drafts";
+import { scheduleDrafts, scheduleTriggerDrafts, scheduleConfigKey, forgetSchedule } from "./schedule-drafts";
 import { Link, useNavigate, useParams, useLocation } from "react-router";
 import { ApiRequestError } from "@/lib/api-client";
 import { randomUUID } from "@/lib/random-uuid";
@@ -43,11 +43,32 @@ export function SchedulePage() {
   const query = usePlatformSchedule(scheduleId);
   if (scheduleId && query.isPending)
     return <InventoryStatePanel title="正在读取安排…" />;
+  // A schedule read before is no longer found once its deletion has taken effect.
+  if (query.data && query.error instanceof ApiRequestError && query.error.status === 404)
+    return <DeletedSchedule key={query.data.id} id={query.data.id} />;
   if (scheduleId && !query.data)
     return (
       <RequestError error={query.error} retry={() => void query.refetch()} />
     );
-  return <ScheduleEditor key={scheduleId ?? "new"} schedule={query.data} />;
+  return <ScheduleEditor key={scheduleId ?? "new"} schedule={query.data} reload={query.refetch} />;
+}
+function DeletedSchedule({ id }: { id: string }) {
+  // A run request sent before the deletion may still have started a task.
+  const [runUncertain] = useState(() => scheduleTriggerDrafts.has(id));
+  useEffect(() => {
+    forgetSchedule(id);
+  }, [id]);
+  return (
+    <InventoryStatePanel
+      title="安排已删除"
+      description={runUncertain && (
+        <>
+          执行请求尚未确认，任务可能已经开始。请<Link className="underline" to="/runs?origin=schedule">查看结果</Link>核对，避免重复执行。
+        </>
+      )}
+      action={<Button asChild variant="outline"><Link to="/scheduled-tasks">返回自动执行</Link></Button>}
+    />
+  );
 }
 export interface ScheduleInput {
   packageKey: string;
@@ -56,7 +77,7 @@ export interface ScheduleInput {
   executionOptions?: ExecutionOptions;
   name?: string;
 }
-function ScheduleEditor({ schedule }: { schedule?: Schedule }) {
+function ScheduleEditor({ schedule, reload }: { schedule?: Schedule; reload: () => Promise<{ data?: Schedule }> }) {
   const { timeZone } = useDisplayMode();
   const location = useLocation();
   const inherited = (location.state as { scheduleInput?: ScheduleInput } | null)
@@ -94,12 +115,16 @@ function ScheduleEditor({ schedule }: { schedule?: Schedule }) {
   const [triggerId, setTriggerId] = useState(() => restored?.triggerId ?? scheduleTriggerDrafts.get(schedule?.id ?? "") ?? randomUUID());
   const [triggerUncertain, setTriggerUncertain] = useState(restored?.triggerUncertain ?? scheduleTriggerDrafts.has(schedule?.id ?? ""));
   const changed = scheduleConfigKey(draft) !== savedValue;
-  const unsaved = changed || parametersDirty || creationUncertain || triggerUncertain;
+  // A deleted schedule can no longer be saved, so edits left on the page are discarded.
+  const edited = !schedule?.desiredDeleted && (changed || parametersDirty);
+  const unsaved = !schedule?.desiredDeleted && (changed || parametersDirty || creationUncertain || triggerUncertain);
   useUnsavedWork(unsaved);
   useEffect(() => {
     if (unsaved) scheduleDrafts.set(draftKey, { value: draft, savedValue, creationUncertain, triggerId, triggerUncertain });
     else scheduleDrafts.delete(draftKey);
-  }, [draftKey, draft, savedValue, creationUncertain, triggerId, triggerUncertain, unsaved]);
+    // A deleted schedule's run request can no longer be confirmed, so its identity is not kept.
+    if (schedule?.desiredDeleted) scheduleTriggerDrafts.delete(schedule.id);
+  }, [draftKey, draft, savedValue, creationUncertain, triggerId, triggerUncertain, unsaved, schedule?.desiredDeleted, schedule?.id]);
   const pkg = packages.data?.items.find((p) => p.key === draft.packageKey);
   const workflow = pkg?.definition.workflows[draft.workflowKey];
   const set = <K extends keyof ScheduleConfig>(
@@ -141,9 +166,14 @@ function ScheduleEditor({ schedule }: { schedule?: Schedule }) {
       )
         setCreationUncertain(false);
       setError(e);
+      // A failed update can still be stored, and the server keeps applying it.
+      const stored = schedule && (await reload()).data;
+      if (stored && scheduleConfigKey(stored) === scheduleConfigKey(draft))
+        setSavedValue(scheduleConfigKey(stored));
     }
   }
   async function trigger() {
+    const sentBefore = triggerUncertain;
     scheduleTriggerDrafts.set(schedule!.id, triggerId);
     setTriggerUncertain(true);
     try {
@@ -159,7 +189,8 @@ function ScheduleEditor({ schedule }: { schedule?: Schedule }) {
       scheduleTriggerDrafts.delete(schedule!.id);
       setTriggerId(randomUUID());
     } catch (e) {
-      if (e instanceof ApiRequestError && [400, 404, 422].includes(e.status)) {
+      // A deleted schedule refuses every request, so a 404 shows only that a first attempt was never recorded.
+      if (e instanceof ApiRequestError && ([400, 422].includes(e.status) || (e.status === 404 && !sentBefore))) {
         setTriggerUncertain(false);
         scheduleTriggerDrafts.delete(schedule!.id);
       }
@@ -182,6 +213,7 @@ function ScheduleEditor({ schedule }: { schedule?: Schedule }) {
                 disabled={
                   parametersDirty ||
                   triggerUncertain ||
+                  schedule?.desiredDeleted ||
                   !draft.name ||
                   (!schedule && !workflow) ||
                   mutations.saveSchedule.isPending
@@ -201,7 +233,7 @@ function ScheduleEditor({ schedule }: { schedule?: Schedule }) {
                   }
                   onClick={() => void trigger()}
                 >
-                  {triggerUncertain ? "确认执行请求" : "立即执行"}
+                  {triggerUncertain && !schedule.desiredDeleted ? "确认执行请求" : "立即执行"}
                 </Button>
               )}
             </div>
@@ -211,11 +243,22 @@ function ScheduleEditor({ schedule }: { schedule?: Schedule }) {
     >
       <FieldGroup>
         <RequestError error={error || packages.error} />
-        {validationMessage && <p role="alert" className="text-sm text-destructive">{validationMessage}</p>}
-        {(changed || parametersDirty) && <p role="status" className="text-sm">有尚未保存的修改。保存后才会用于自动执行；返回本页可继续编辑，刷新或关闭前请先保存。</p>}
-        {schedule && (changed || parametersDirty) && <p className="text-sm">立即执行使用已保存的安排，请先保存本次修改。</p>}
+        {validationMessage && !schedule?.desiredDeleted && <p role="alert" className="text-sm text-destructive">{validationMessage}</p>}
+        {edited && <p role="status" className="text-sm">有尚未保存的修改。保存后才会用于自动执行；返回本页可继续编辑，刷新或关闭前请先保存。</p>}
+        {schedule && edited && <p className="text-sm">立即执行使用已保存的安排，请先保存本次修改。</p>}
         {savedNotice && !changed && <p role="status" className="text-sm">{savedNotice}</p>}
-        {triggerUncertain && <p role="alert">执行请求尚未确认，任务可能已经开始。请点击“确认执行请求”核对，避免重复执行。</p>}
+        {triggerUncertain && (
+          <p role="alert">
+            执行请求尚未确认，任务可能已经开始。
+            {schedule?.desiredDeleted ? (
+              <>
+                请<Link className="underline" to="/runs?origin=schedule">查看结果</Link>核对，避免重复执行。
+              </>
+            ) : (
+              "请点击“确认执行请求”核对，避免重复执行。"
+            )}
+          </p>
+        )}
         {schedule && (
           <InventoryStatePanel
             title={
@@ -235,7 +278,11 @@ function ScheduleEditor({ schedule }: { schedule?: Schedule }) {
             description={
               schedule.syncStatus === "synced"
                 ? schedule.paused ? "未来自动执行已暂停，当前任务继续运行。" : "将按下方确认的时间自动执行。"
-                : schedule.syncStatus === "failed" ? "修改尚未生效，之前的安排可能仍在执行。请核对设置后再次保存，系统也会继续尝试。" : "正在应用修改，之前的安排可能仍在执行。请等待状态确认。"
+                : schedule.syncStatus === "failed"
+                  ? schedule.desiredDeleted
+                    ? "删除尚未生效，之前的安排可能仍在执行。系统会继续尝试，也可以再次删除。"
+                    : "修改尚未生效，之前的安排可能仍在执行。请核对设置后再次保存，系统也会继续尝试。"
+                  : "正在应用修改，之前的安排可能仍在执行。请等待状态确认。"
             }
           />
         )}
@@ -250,7 +297,7 @@ function ScheduleEditor({ schedule }: { schedule?: Schedule }) {
             }
           />
         )}
-        {schedule && !workflow && (
+        {schedule && !workflow && !schedule.desiredDeleted && (
           <InventoryStatePanel
             tone="warning"
             title="此任务已不可用"
@@ -269,7 +316,7 @@ function ScheduleEditor({ schedule }: { schedule?: Schedule }) {
             ；系统会沿用同一请求，避免创建重复安排。
           </p>
         )}
-        <fieldset disabled={creationUncertain || triggerUncertain} className="min-w-0">
+        <fieldset disabled={creationUncertain || triggerUncertain || schedule?.desiredDeleted} className="min-w-0">
           <FieldGroup>
             <TextField
               label="安排名称"
@@ -322,7 +369,7 @@ function ScheduleEditor({ schedule }: { schedule?: Schedule }) {
                     onDirtyChange={setParametersDirty}
                   />
                 </div>
-                {parametersDirty && (
+                {parametersDirty && !schedule?.desiredDeleted && (
                   <p role="alert">
                     业务信息尚未填写完成，请检查后保存安排。
                   </p>
@@ -400,7 +447,10 @@ function ScheduleEditor({ schedule }: { schedule?: Schedule }) {
               onConfirm={() =>
                 mutations.deleteSchedule
                   .mutateAsync(schedule.id)
-                  .then(() => navigate("/scheduled-tasks"))
+                  .then(() => {
+                    forgetSchedule(schedule.id);
+                    navigate("/scheduled-tasks");
+                  })
                   .catch(setError)
               }
             />

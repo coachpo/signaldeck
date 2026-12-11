@@ -81,10 +81,17 @@ def query_history(
         query = query.where(
             or_(
                 title.contains(q, autoescape=True),
+                workflow["name"].astext.contains(q, autoescape=True),
                 RunRow.id.contains(q, autoescape=True),
                 RunRow.spec["packageKey"].astext.contains(q, autoescape=True),
                 RunRow.spec["workflowKey"].astext.contains(q, autoescape=True),
-                cast(RunRow.output, String).contains(q, autoescape=True),
+                # A large output kept as an attachment holds only its reference object here;
+                # JSONB `?` alone also matches an array element or a string equal to the key.
+                ~(
+                    (func.jsonb_typeof(RunRow.output) == "object")
+                    & RunRow.output.has_key("$artifact")
+                )
+                & cast(RunRow.output, String).contains(q, autoescape=True),
             )
         )
     for expression, value in (

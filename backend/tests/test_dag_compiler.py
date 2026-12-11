@@ -60,6 +60,20 @@ def test_compiler_merges_all_edge_sources_and_is_order_independent() -> None:
     assert compile_package(value).content_hash == first.content_hash
 
 
+def test_plans_follow_hashed_content_not_submitted_list_order() -> None:
+    value = package()
+    value["workflows"]["main"]["nodes"]["join"] = {
+        "uses": "echo",
+        "inputMapping": {"ref": "workflow.input"},
+        "dependsOn": ["second", "first", "first"],
+    }
+    submitted = compile_package(value)
+    canonical = compile_package(submitted.package)
+    assert canonical.content_hash == submitted.content_hash
+    # Edge locations point at the stored canonical source, so equal content has equal plans.
+    assert canonical.plans == submitted.plans
+
+
 @pytest.mark.parametrize("source", ["input", "condition"])
 def test_cycles_through_inferred_edges_are_located(source: str) -> None:
     value = package()

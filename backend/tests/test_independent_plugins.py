@@ -30,6 +30,7 @@ NOTES_RELEASE = (PLUGINS / "notes" / "VERSION").read_text().strip()
 for directory in ("runtime", "finance", "digital_oracle", "notes"):
     sys.path.insert(0, str(PLUGINS / directory))
 
+from finance_plugin.config import FinanceSettings  # noqa: E402
 from finance_plugin.main import create_app as finance_app  # noqa: E402
 from finance_plugin.providers.quote_provider import DeterministicQuoteProvider  # noqa: E402
 from notes_plugin.main import create_app as notes_app  # noqa: E402
@@ -486,11 +487,36 @@ def test_resource_scopes_are_enforced_in_plugin_business_queries(database_url):
         with pytest.raises(ValueError, match="operation_scope_conflict"):
             app.state.journal.query(context["operationId"], other["resourceBindings"], [create])
     app.state.engine.dispose()
-    finance = finance_app(database_url, DeterministicQuoteProvider())
+    finance = finance_app(
+        database_url,
+        DeterministicQuoteProvider(),
+        settings=FinanceSettings(quote_provider_backend="deterministic"),
+    )
     with TestClient(finance):
         quote = "signaldeck/finance/market_data_quote_lookup"
         with pytest.raises(ValueError, match="finance_symbol_not_granted"):
             finance.state.execute(quote, {"symbols": ["AAPL"]}, invocation(quote))
+        typed = invocation(quote)
+        typed["resourceBindings"]["finance-market-data"]["allowedSymbols"] = ["msft", " AAPL "]
+        quotes = finance.state.execute(quote, {"symbols": [" msft", "AAPL"]}, typed)["quotes"]
+        assert [item["symbol"] for item in quotes] == ["MSFT", "AAPL"]
+        with pytest.raises(ValueError, match="finance_symbol_not_granted"):
+            finance.state.execute(quote, {"symbols": ["NVDA"]}, typed)
+        news = "signaldeck/finance/news_lookup"
+        scope = {key: typed[key] for key in ("resourceGrants", "resourceBindings")}
+        market = finance.state.execute(
+            news,
+            {
+                "symbols": None,
+                "query": None,
+                "scope": "market",
+                "startDate": None,
+                "endDate": None,
+                "itemLimit": 3,
+            },
+            {**invocation(news), **scope},
+        )
+        assert market["symbols"] == [] and market["items"]
     finance.state.engine.dispose()
 
 

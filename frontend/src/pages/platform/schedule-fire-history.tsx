@@ -61,8 +61,9 @@ export function ScheduleFireHistory({ scheduleId }: { scheduleId: string }) {
                 </span>
               )}
             </div>
-            {fire.errorCode && (
-              <ExecutionDiagnostic code={fire.errorCode} />
+            {/* A fire with a Run is explained by that Run's result. */}
+            {fire.errorCode && !fire.runId && (
+              <ExecutionDiagnostic code={fire.errorCode} hasRun={false} />
             )}
           </article>
         ))}
