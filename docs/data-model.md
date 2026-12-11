@@ -61,7 +61,9 @@ Run 的不可变快照就是 `platform_runs.spec` 中的 `ResolvedRunSpec`，与
 | `model`、`tool` | 本次 Agent 执行的 `agent` 证据；工具证据的 ID 即 operation ID，另存限定的 `toolId`。 |
 | `attempt` | `model` 或 `tool` 证据；`metadata.networkKind` 为模型的 `model_request`，或工具的 `execute`、`query`、`cache_validation`。 |
 
-调用归属树与编译计划的依赖图分开保存：多上游汇聚节点只有一条 Run/节点/Agent 归属链，多个来源由计划中的边和输入引用关联，不伪造多个父级。同一工具 operation 的执行所有权使用会话级 `pg_try_advisory_lock`，不另设待执行队列表；锁只防止存活调用重叠执行，不能证明外部写入没有发生，等待与恢复见[架构说明](../backend/ARCHITECTURE.md#运行与证据)。取得所有权时，停止的前一所有者留下的 `running` 网络 attempt 记为 `unknown`，错误代码 `worker_interrupted`。Agent 调用结束时，它名下仍在进行的模型与工具调用及其网络 attempt 记为 `unknown`/`worker_interrupted`，之后到达的真实结果仍可替换；这时或引擎直接结束 Run 时，尚未发出请求的 `pending` 工具调用记为 `cancelled`，之后的投递也不再发出它，因此不计入未知效果或未知结果。
+调用归属树与编译计划的依赖图分开保存：多上游汇聚节点只有一条 Run/节点/Agent 归属链，多个来源由计划中的边和输入引用关联，不伪造多个父级。同一工具 operation 的执行所有权使用会话级 `pg_try_advisory_lock`，不另设待执行队列表；锁只防止存活调用重叠执行，不能证明外部写入没有发生，等待与恢复见[架构说明](../backend/ARCHITECTURE.md#运行与证据)。取得所有权时，停止的前一所有者留下的 `running` 网络 attempt 记为 `unknown`，错误代码 `worker_interrupted`。
+
+模型和工具请求在发送前必须登记网络 attempt，且只能在 Run 与所属 Agent 仍可执行时登记。登记和 Agent 结束都按 Run 行、Agent 证据、子证据的顺序取锁；Agent 终态和未完成子证据在同一事务提交。引擎直接结束 Run 时则先锁 Run 再收尾。未登记 attempt 的 `pending` 工具调用记为 `cancelled`，不计入未知效果或未知结果。已经登记但未确认的请求仍按在途处理，可记为 `unknown`；之后到达的真实结果仍可确认，但迟到的投递不能登记新的 attempt。
 
 模型证据与其网络 attempt 在同一事务确认。二者的 metadata 保存 `resourceId`、`modelBindingDigest`（含凭据修订的绑定摘要，最近观察按它对应当前配置）、实际请求的 `outputTokenLimit` 与 `outputTokenLimitParameter`、供应商报告的 `usage.inputTokens`/`usage.outputTokens`（未报告为 null，不推断）和闭合的 `finishReason`；没有 `metadata.usage` 的旧证据从成功响应里的 SDK 用量读取，只采用正数，零值视为未知。失败另存 `failureType` 和 `errorCategory`：HTTP 失败只按状态码和结构化错误标识归为 `quota`、`authentication`、`rate_limit`、`model`、`input` 或 `unknown`，不保存供应商错误正文；输出超限、用量缺失和截断分别为 `output_limit`、`usage_unavailable` 和 `output_truncated`，对应稳定失败代码 `model_output_limit_exceeded`、`model_usage_unavailable` 和 `model_output_truncated`，并保留已报告的用量和结束原因。Agent 预算耗尽记为 `agent_budget_exceeded`，读取时归为 `budget_exceeded`。
 

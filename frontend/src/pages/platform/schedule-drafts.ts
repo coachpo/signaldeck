@@ -1,4 +1,9 @@
-import type { ScheduleConfig } from "@/lib/types/workflow-platform";
+import { useEffect } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { ApiRequestError } from "@/lib/api-client";
+import { workflowPlatformApi } from "@/lib/api/workflow-platform";
+import { queryKeys } from "@/lib/query-keys";
+import type { Schedule, ScheduleConfig } from "@/lib/types/workflow-platform";
 import { registerRetainedWork } from "@/lib/retained-work";
 
 export type ScheduleDraft = {
@@ -25,4 +30,34 @@ registerRetainedWork(() => scheduleDrafts.size > 0 || scheduleTriggerDrafts.size
 export function forgetSchedule(id: string) {
   scheduleDrafts.delete(id);
   scheduleTriggerDrafts.delete(id);
+}
+
+export function isScheduleNotFound(error: unknown) {
+  return error instanceof ApiRequestError && error.status === 404 && error.code === "schedule_not_found";
+}
+
+export function useReconcileUnlistedScheduleDrafts(items: Schedule[] | undefined, readAt: number) {
+  const client = useQueryClient();
+  useEffect(() => {
+    if (!items || !readAt) return;
+    const retainedIds = new Set(scheduleTriggerDrafts.keys());
+    for (const { value } of scheduleDrafts.values()) {
+      // An unready creation identity is not evidence that a schedule ever existed.
+      if (value.id) retainedIds.add(value.id);
+    }
+    const listedIds = new Set(items.map(({ id }) => id));
+    for (const id of retainedIds) {
+      if (listedIds.has(id)) continue;
+      // An absent row is not a deletion; confirm using a fresh read of just that schedule.
+      void client.fetchQuery({
+        queryKey: queryKeys.platform.schedules.detail(id),
+        queryFn: () => workflowPlatformApi.schedule(id),
+        staleTime: 0,
+        retry: false,
+      }).then(
+        (schedule) => { if (schedule.desiredDeleted) forgetSchedule(id); },
+        (error: unknown) => { if (isScheduleNotFound(error)) forgetSchedule(id); },
+      );
+    }
+  }, [client, items, readAt]);
 }

@@ -11,6 +11,7 @@ from temporalio.client import WorkflowFailureError
 from temporalio.common import RetryPolicy
 from temporalio.exceptions import ActivityError
 from temporalio.exceptions import ApplicationError as TemporalApplicationError
+from temporalio.service import RPCError, RPCStatusCode
 
 with workflow.unsafe.imports_passed_through():
     from pydantic import ValidationError
@@ -23,9 +24,13 @@ with workflow.unsafe.imports_passed_through():
     from app.domain.schema_contract import DomainValidationError
     from app.domain.tool_contracts import canonical_digest
     from app.infrastructure.platform_store import PlatformStore
+    from app.infrastructure.schedule_fires import RUN_HISTORY_UNAVAILABLE
     from app.infrastructure.schedule_store import ScheduleStore
     from app.infrastructure.temporal_dispatch import TemporalRunEngine
-    from app.infrastructure.temporal_projection import TemporalExecutionObserver
+    from app.infrastructure.temporal_projection import (
+        ENGINE_EXECUTION_FAILURE_CODES,
+        TemporalExecutionObserver,
+    )
 
 
 @workflow.defn
@@ -247,8 +252,9 @@ class TemporalScheduleActivities:
             pass
         await self._watch(run_id)
 
-    async def _watch(self, run_id: str) -> bool:
-        """Record the fire's outcome once its Run ends; False if the engine stopped the Run."""
+    async def _watch(self, run_id: str) -> str | None:
+        """Record the fire's outcome and return any error that ends the wait."""
+        start_admitted, _ = await asyncio.to_thread(self.schedules.fires.start_admission, run_id)
 
         async def heartbeat() -> None:
             while True:
@@ -257,12 +263,27 @@ class TemporalScheduleActivities:
 
         heartbeat_task = asyncio.create_task(heartbeat())
         try:
-            result = await self.engine.result(run_id)
+            try:
+                result = await self.engine.result(run_id)
+            except WorkflowFailureError:
+                await self._failed(run_id)
+                return "scheduled_run_failed"
             await asyncio.to_thread(self._finished, run_id, result)
-            return True
-        except WorkflowFailureError:
-            await self._failed(run_id)
-            return False
+            return None
+        except RPCError as exc:
+            if exc.status != RPCStatusCode.NOT_FOUND:
+                raise
+            # A missing execution can also mean its start was not yet delivered.
+            outcome = await asyncio.to_thread(
+                self.schedules.fires.finish_without_history, run_id, start_admitted=start_admitted
+            )
+            if outcome is None:
+                raise
+            if outcome.error_code == RUN_HISTORY_UNAVAILABLE:
+                return RUN_HISTORY_UNAVAILABLE
+            if outcome.error_code in ENGINE_EXECUTION_FAILURE_CODES:
+                return "scheduled_run_failed"
+            return None
         finally:
             heartbeat_task.cancel()
             await asyncio.gather(heartbeat_task, return_exceptions=True)
@@ -283,9 +304,10 @@ class TemporalScheduleActivities:
 
         # Whatever ends a wait attempt (lease loss, pause, reset, worker shutdown or the fire's
         # own cancel) leaves the Run alone; the workflow decides whether to stop it.
-        if not await self._watch(run_id):
+        error = await self._watch(run_id)
+        if error is not None:
             raise TemporalApplicationError(
-                "Scheduled Run did not succeed", type="scheduled_run_failed", non_retryable=True
+                "Scheduled Run did not produce an engine result", type=error, non_retryable=True
             )
 
     def _finished(self, run_id: str, result: Any) -> None:

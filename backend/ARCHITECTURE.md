@@ -27,6 +27,8 @@ Core 按 Ports and Adapters 分层。调用传领域值和只读投影，不传 
 
 [计划适配器](app/infrastructure/temporal_schedules.py)先保存期望定义再与引擎对账。只有 Temporal 计算日历、夏令时、重叠和补做；预览不写计划或启动 Run。Fire 等待所关联 Run 的实际终态，因此长任务仍参与重叠判断。等待尝试因租约丢失、暂停、重置或 worker 停止而结束时不取消 Run，由下一次尝试继续等待；fire 本身被取消时，先等进行中的启动或等待尝试在 Temporal 中有结果（取消、超时或失败都算），再以带重试的清理步骤按启动身份查找它启动的 Run：找到时照常记录取消请求，与收到取消的排队 Run 一样先交付仍未交付的启动、再交付取消，等到终态后结束；启动被拒时把 fire 记为失败并结束。找不到 Run 时，清理按同一身份登记 fire，把尚未结束的记为启动前取消（已因启动被拒结束的保留原因）；超时后仍在运行的启动尝试随后见到 fire 已结束便不再创建 Run，若已提交了 Run 则为它请求取消。Core 升级后 dispatcher 按原修订重写未来 action 的目标队列，不再创建用户修订；已触发的 fire 和 Run 保留原队列，失败的重绑定由下一轮重试。
 
+Temporal 找不到关联 Run 的执行历史时，计划优先采用已保存的 fire 或 Run 终态。若读取前已确认启动但没有保留终态，fire 记为 `engine_history_unavailable` 并结束等待或清理，不推断 Run 结果。启动尚未确认且没有终态时仍可重试。已观察到开始执行的 Run 不因启动回执丢失而再次向引擎投递启动。
+
 [Core 制品清单](app/infrastructure/core_artifacts.py)把可执行源码、依赖锁、运行时版本与应用版本绑定为 digest；Markdown 与外部 Workflow 数据不进入清单。Worker 为每个保留的闭包运行核验后的独立环境，不从当前 checkout 补代码。保留更多闭包会增加磁盘、环境和进程开销；删掉仍被引用的制品会阻止相关执行继续。恢复范围见[数据模型](../docs/data-model.md)。
 
 ## 入口

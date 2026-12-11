@@ -6,6 +6,14 @@ from temporalio.client import Client, WorkflowExecutionStatus
 
 from app.application.execution_projection import EngineTerminalFact
 
+_EXECUTION_FAILURES = {
+    WorkflowExecutionStatus.TIMED_OUT: "engine_execution_timed_out",
+    WorkflowExecutionStatus.CANCELED: "engine_execution_cancelled",
+    WorkflowExecutionStatus.FAILED: "engine_execution_failed",
+    WorkflowExecutionStatus.TERMINATED: "engine_execution_terminated",
+}
+ENGINE_EXECUTION_FAILURE_CODES = frozenset(_EXECUTION_FAILURES.values())
+
 
 class TemporalExecutionObserver:
     def __init__(self, client: Client, observation_timeout: float = 5):
@@ -36,23 +44,20 @@ class TemporalExecutionObserver:
             return EngineTerminalFact(
                 status="failed",
                 finished_at=description.close_time,
-                error_code="engine_execution_timed_out",
+                error_code=_EXECUTION_FAILURES[status],
                 interrupted_status="timed_out",
             )
         if status == WorkflowExecutionStatus.CANCELED:
             return EngineTerminalFact(
                 status="cancelled",
                 finished_at=description.close_time,
-                error_code="engine_execution_cancelled",
+                error_code=_EXECUTION_FAILURES[status],
                 interrupted_status="cancelled",
             )
         if status in {WorkflowExecutionStatus.FAILED, WorkflowExecutionStatus.TERMINATED}:
-            code = (
-                "engine_execution_failed"
-                if status == WorkflowExecutionStatus.FAILED
-                else "engine_execution_terminated"
-            )
             return EngineTerminalFact(
-                status="failed", finished_at=description.close_time, error_code=code
+                status="failed",
+                finished_at=description.close_time,
+                error_code=_EXECUTION_FAILURES[status],
             )
         return None

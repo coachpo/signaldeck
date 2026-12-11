@@ -1,9 +1,10 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, expect, it, vi } from "vitest";
 import { stubInsecureContext } from "@/test/insecure-context";
 import { hasRetainedWork } from "@/lib/retained-work";
+import { queryKeys } from "@/lib/query-keys";
 import { SchedulePage } from "./schedules";
 import { scheduleDrafts, scheduleTriggerDrafts } from "./schedule-drafts";
 afterEach(() => { vi.unstubAllGlobals(); scheduleDrafts.clear(); scheduleTriggerDrafts.clear(); });
@@ -150,6 +151,7 @@ const json = (value: unknown, status = 200) =>
   new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json" } });
 function openSchedule(command: (method: string, body?: Record<string, unknown>) => Response, current: () => Response | Promise<Response>) {
   let previews = 0;
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
   vi.stubGlobal("fetch", vi.fn(async (url: string, options?: RequestInit) => {
     if (url.endsWith("/workflow-packages")) return json(packages);
     if (url.endsWith("/schedules/s-1"))
@@ -161,12 +163,13 @@ function openSchedule(command: (method: string, body?: Record<string, unknown>) 
     throw new Error(`Unexpected request: ${url}`);
   }));
   render(
-    <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })}>
+    <QueryClientProvider client={client}>
       <MemoryRouter initialEntries={["/scheduled-tasks/s-1"]}>
         <Routes><Route path="/scheduled-tasks/:scheduleId" element={<SchedulePage />} /></Routes>
       </MemoryRouter>
     </QueryClientProvider>,
   );
+  return client;
 }
 it("shows a change stored despite a failed save as not yet applied, and keeps an unstored change unsaved", async () => {
   let stored: object = savedSchedule;
@@ -337,9 +340,10 @@ async function requestRunNowThenConfirm() {
   await waitFor(() => expect(confirm).toBeEnabled());
   fireEvent.click(confirm);
 }
-it("keeps a sent run request unconfirmed when confirming it finds the schedule's deletion stored", async () => {
+it("keeps a sent run request warning when stored deletion takes effect on the same page", async () => {
   let stored: object = savedSchedule;
-  openSchedule(noCommand, () => json(stored));
+  let deleted = false;
+  const client = openSchedule(noCommand, () => deleted ? scheduleNotFound() : json(stored));
   answerRunRequests(() => { throw new TypeError("connection lost"); }, () => {
     // Another window stored the schedule's deletion after the first request was sent.
     stored = storedDeletion;
@@ -349,7 +353,14 @@ it("keeps a sent run request unconfirmed when confirming it finds the schedule's
   expect(await screen.findByText("正在停止未来自动执行")).toBeVisible();
   expect(screen.getByText(/任务可能已经开始/)).toBeVisible();
   expect(screen.getByRole("link", { name: "查看结果" })).toHaveAttribute("href", "/runs?origin=schedule");
-  await waitFor(() => expect(scheduleTriggerDrafts.has("s-1")).toBe(false));
+  await waitFor(() => expect(hasRetainedWork()).toBe(false));
+  deleted = true;
+  await act(() => client.refetchQueries({ queryKey: queryKeys.platform.schedules.detail("s-1"), exact: true }));
+  expect(await screen.findByText("安排已删除")).toBeVisible();
+  expect(screen.getByText(/任务可能已经开始/)).toBeVisible();
+  expect(screen.getByRole("link", { name: "查看结果" })).toHaveAttribute("href", "/runs?origin=schedule");
+  expect(screen.queryByRole("button", { name: "确认执行请求" })).not.toBeInTheDocument();
+  expect(hasRetainedWork()).toBe(false);
 });
 it("keeps a sent run request unconfirmed when confirming it finds the schedule deleted", async () => {
   let deleted = false;

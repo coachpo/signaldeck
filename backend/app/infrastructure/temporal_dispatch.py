@@ -65,14 +65,21 @@ class TemporalRunEngine:
             # Delivery can be repeated after an accepted response was lost.
             await self._exists(spec.run_id, spec_hash)
 
-    async def cancel(self, run_id: str) -> None:
+    async def cancel(self, run_id: str, *, start_admitted: bool) -> None:
         handle = self.client.get_workflow_handle(run_id)
         try:
             await handle.cancel()
         except RPCError as exc:
             if exc.status != RPCStatusCode.NOT_FOUND:
                 raise
-            description = await handle.describe()
+            try:
+                description = await handle.describe()
+            except RPCError as observation:
+                # If start was acknowledged before this call, a vanished execution does
+                # not need cancellation. Otherwise, start may still be in flight.
+                if start_admitted and observation.status == RPCStatusCode.NOT_FOUND:
+                    return
+                raise
             if description.status == WorkflowExecutionStatus.RUNNING:
                 raise
 

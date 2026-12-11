@@ -27,6 +27,21 @@ from app.infrastructure.platform_projection_store import PlatformProjectionStore
 from app.infrastructure.platform_transactions import lock_identity
 
 
+def read_start_admission(session: Session, run_id: str) -> tuple[bool, str | None]:
+    """Return acceptance and rejection evidence for the original start command."""
+    receipt = session.execute(
+        select(CommandRow.delivered_at, CommandRow.rejection_code).where(
+            CommandRow.id == "start:" + run_id
+        )
+    ).one_or_none()
+    if receipt is None:
+        return False, None
+    return (
+        receipt.delivered_at is not None and receipt.rejection_code is None,
+        receipt.rejection_code,
+    )
+
+
 class PlatformRunStore(PlatformProjectionStore):
     session_factory: sessionmaker[Session]
 
@@ -240,9 +255,6 @@ class PlatformRunStore(PlatformProjectionStore):
                 command.rejection_code = error_code
             command.delivered_at = now
 
-    def command_rejection(self, command_id: str) -> str | None:
-        """Return the immutable pre-engine rejection receipt, independent of run projection."""
+    def start_admission(self, run_id: str) -> tuple[bool, str | None]:
         with self.session_factory() as session:
-            return session.scalar(
-                select(CommandRow.rejection_code).where(CommandRow.id == command_id)
-            )
+            return read_start_admission(session, run_id)

@@ -448,9 +448,9 @@ def test_command_delivery_busy_guard_and_admission_rejection_are_atomic(store: P
         store.reject_run_admission(command.id, "core_artifact_unavailable")
     detail = store.get_run("run-1")
     assert detail.status == "failed" and detail.error_code == "core_artifact_unavailable"
-    assert store.command_rejection(command.id) == "core_artifact_unavailable"
+    assert store.start_admission(command.run_id) == (False, "core_artifact_unavailable")
     store.reject_run_admission(command.id, "other_failure")
-    assert store.command_rejection(command.id) == "core_artifact_unavailable"
+    assert store.start_admission(command.run_id) == (False, "core_artifact_unavailable")
     assert detail.output is None and detail.finished_at is not None
     assert store.pending_commands() == []
     with store.command_delivery(command.id) as delivered:
@@ -462,7 +462,7 @@ def test_admission_rejection_keeps_confirmed_run_output(store: PlatformStore):
     store.project_run("run-1", "succeeded", {"answer": "confirmed"})
     store.reject_run_admission("start:run-1", "core_artifact_unavailable")
     assert store.get_run("run-1").status == "succeeded"
-    assert store.command_rejection("start:run-1") is None
+    assert store.start_admission("run-1") == (True, None)
     assert store.get_run("run-1").output == {"answer": "confirmed"}
     assert store.pending_commands() == []
 

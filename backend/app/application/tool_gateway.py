@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from typing import Any, Protocol
 
 from app.application.tool_cache import ToolCacheStore, fetched_result, read_cache_key
+from app.domain.execution import ApplicationError
 from app.domain.schema_contract import DomainValidationError, validate_value
 from app.domain.tool_contracts import (
     PluginRelease,
@@ -43,7 +44,7 @@ class ToolEvidenceStore(Protocol):
         ...
 
     async def begin_attempt(self, operation_id: str, kind: str) -> int:
-        """Durably allocate a network-attempt number before sending."""
+        """Durably admit a network attempt before sending, or reject a closed operation."""
         ...
 
     async def finish_attempt(self, operation_id: str, attempt: int, result: ToolResult) -> None: ...
@@ -135,7 +136,13 @@ class ToolGateway:
             if not owned:
                 # A live owner may still commit an external effect or its result evidence.
                 return ToolResult(status="unknown", code="operation_in_progress", retryable=True)
-            return await self._call_owned(release, tool, arguments, context)
+            try:
+                return await self._call_owned(release, tool, arguments, context)
+            except ApplicationError as exc:
+                if exc.code != "operation_cancelled":
+                    raise
+                # Denying a new attempt cannot replace the outcome of an earlier request.
+                return ToolResult(status="failed", code=exc.code)
 
     async def _call_owned(
         self,
@@ -297,13 +304,23 @@ class ToolGateway:
         if not resources:
             resources = {"plugin:" + release.plugin_id: {}}
         admitted = False
+        denied: ApplicationError | None = None
         try:
             async with self.limiter.acquire(resources, context.operation_id, context.deadline):
                 admitted = True
-                return await self._network_attempt(
-                    release, tool, arguments, context, verify_only=verify_only
-                )
+                try:
+                    return await self._network_attempt(
+                        release, tool, arguments, context, verify_only=verify_only
+                    )
+                except ApplicationError as exc:
+                    if exc.code != "operation_cancelled":
+                        raise
+                    # Preserve the denial across normal permit release without wrapping it
+                    # in the limiter's TaskGroup or masking an independent release error.
+                    denied = exc
         except Exception:
+            if denied is not None:
+                raise
             if not admitted:
                 # Without a permit nothing was sent, so the call had no effect.
                 expired = datetime.now(UTC) >= context.deadline
@@ -314,6 +331,8 @@ class ToolGateway:
             if verify_only:
                 return ToolResult(status="failed", code="plugin_release_unavailable")
             return ToolResult(status="unknown", code="external_resource_interrupted")
+        assert denied is not None
+        raise denied
 
     async def _network_attempt(
         self,

@@ -179,15 +179,26 @@ class TemporalScheduleService:
                 if run_id is not None:
                     if fire.run_id is None:
                         self.store.fires.launched(fire.trigger_id, run_id)
-                    rejection = self.store.fires.admission_failure(run_id)
+                    start_admitted, rejection = self.store.fires.start_admission(run_id)
                     if rejection:
                         self.store.fires.finished(run_id, "failed", rejection)
                         counts["projected"] += 1
                         continue
-                    fact = await observer.terminal_fact(run_id)
-                    if fact is not None:
-                        self.store.fires.finished(run_id, fact.status, fact.error_code)
+                    try:
+                        fact = await observer.terminal_fact(run_id)
+                    except RPCError as exc:
+                        if exc.status != RPCStatusCode.NOT_FOUND:
+                            raise
+                        outcome = self.store.fires.finish_without_history(
+                            run_id, start_admitted=start_admitted
+                        )
+                        if outcome is None:
+                            raise
                         counts["projected"] += 1
+                    else:
+                        if fact is not None:
+                            self.store.fires.finished(run_id, fact.status, fact.error_code)
+                            counts["projected"] += 1
                     continue
                 execution = await self.client.get_workflow_handle(
                     fire.engine_workflow_id, run_id=fire.engine_run_id

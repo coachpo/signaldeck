@@ -4,15 +4,18 @@ or exhausting a safe read."""
 from __future__ import annotations
 
 import asyncio
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock
 
 import pytest
 
+from app.application.tool_cache import ToolCacheStore, fetched_result, read_cache_key
 from app.application.tool_gateway import ToolGateway
 from app.domain.execution import ApplicationError
 from app.domain.tool_contracts import (
     ToolCatalog,
     ToolOperationRecord,
+    ToolReadCachePolicy,
     ToolResult,
     canonical_digest,
 )
@@ -57,6 +60,13 @@ def attempts(platform, invocation):
     evidence = platform.get_run(invocation.run_id).evidence
     return sorted(
         (item for item in evidence if item.kind == "attempt"), key=lambda item: item.attempt
+    )
+
+
+def end_invocation(platform, invocation_id):
+    agent = platform.get_evidence(invocation_id)
+    platform.project_agent(
+        agent.model_copy(update={"status": "cancelled", "finished_at": datetime.now(UTC)})
     )
 
 
@@ -228,7 +238,7 @@ def test_call_cancelled_while_waiting_for_a_permit_is_closed_as_cancelled(platfo
             waiting.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await waiting
-        platform.close_unconfirmed_calls(invocation.invocation_id)
+        end_invocation(platform, invocation.invocation_id)
         run = platform.get_run(invocation.run_id)
         call = next(item for item in run.evidence if item.id == invocation.operation_id)
         assert call.status == "cancelled" and call.finished_at is not None
@@ -240,11 +250,15 @@ def test_call_cancelled_while_waiting_for_a_permit_is_closed_as_cancelled(platfo
 
 
 @pytest.mark.parametrize(
-    "expired, expected, expected_calls",
-    [(False, ("succeeded", None), 1), (True, ("failed", "deadline_exceeded"), 0)],
+    "expired, ended, expected, expected_calls",
+    [
+        (False, False, ("succeeded", None), 1),
+        (True, False, ("failed", "deadline_exceeded"), 0),
+        (True, True, ("failed", "operation_cancelled"), 0),
+    ],
 )
 def test_write_an_earlier_delivery_never_sent_is_not_treated_as_possibly_applied(
-    platform, expired, expected, expected_calls
+    platform, expired, ended, expected, expected_calls
 ):
     async def scenario():
         definition = tool("write")
@@ -265,6 +279,8 @@ def test_write_an_earlier_delivery_never_sent_is_not_treated_as_possibly_applied
                 arguments=ARGUMENTS,
             )
         )
+        if ended:
+            end_invocation(platform, invocation.invocation_id)
         transport = Transport([ToolResult(status="succeeded", output={"value": 2})])
         # The plugin can neither look up nor deduplicate an earlier write.
         gateway = ToolGateway(ToolCatalog((release(definition),)), transport, evidence)
@@ -273,6 +289,8 @@ def test_write_an_earlier_delivery_never_sent_is_not_treated_as_possibly_applied
         assert transport.calls == expected_calls and transport.queries == 0
         run = platform.get_run(invocation.run_id)
         assert not run.has_unknown_effects
+        if ended:
+            assert platform.get_evidence(invocation.operation_id).status == "cancelled"
 
     asyncio.run(scenario())
 
@@ -305,8 +323,7 @@ def test_permit_failing_after_a_confirmed_result_never_replaces_it(platform, eff
 
 
 def test_ended_agent_invocation_leaves_no_call_running(platform, tmp_path):
-    from datetime import UTC, datetime
-    from unittest.mock import AsyncMock, Mock
+    from unittest.mock import Mock
 
     from app.domain.execution import ExecutionEvidence
     from app.infrastructure.artifact_store import ArtifactStore
@@ -407,12 +424,16 @@ def test_delivery_that_outlived_its_agent_never_sends_the_cancelled_call(platfor
             await asyncio.wait_for(refused.wait(), 10)
             # Its heartbeat timed out while it waited for the plugin's only permit, so the
             # Agent ended without it, yet its worker still reaches PostgreSQL and the plugin.
-            await asyncio.to_thread(platform.close_unconfirmed_calls, invocation.invocation_id)
+            await asyncio.to_thread(end_invocation, platform, invocation.invocation_id)
         closed = platform.get_evidence(invocation.operation_id)
         assert closed.status == "cancelled"
         # The permit is free again, so the delivery is admitted after its call was closed.
-        with pytest.raises(ApplicationError):
-            await asyncio.wait_for(outlived, 10)
+        denied = await asyncio.wait_for(outlived, 10)
+        assert (denied.status, denied.code, denied.retryable) == (
+            "failed",
+            "operation_cancelled",
+            False,
+        )
         assert transport.calls == 0 and not attempts(platform, invocation)
         assert platform.get_evidence(invocation.operation_id) == closed
         operation = await PostgresToolEvidenceStore(platform.session_factory).get_operation(
@@ -421,5 +442,52 @@ def test_delivery_that_outlived_its_agent_never_sends_the_cancelled_call(platfor
         assert (operation.status, operation.attempts, operation.result) == ("pending", 0, None)
         run = platform.get_run(invocation.run_id)
         assert not run.has_unknown_effects and not run.has_unknown_results
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("network_kind", [None, "execute", "query", "cache_validation"])
+def test_ended_agent_refuses_unseen_operations_and_new_attempts(platform, network_kind):
+    async def scenario():
+        definition = tool("write" if network_kind == "query" else "read", max_attempts=1)
+        invocation = invocation_for(definition)
+        plugin = release(definition, supports_operation_query=network_kind == "query")
+        evidence = PostgresToolEvidenceStore(platform.session_factory)
+        success = ToolResult(status="succeeded", output={"value": 2})
+        transport = Transport([success], query=ToolResult(status="not_found"))
+        transport.verify_release = AsyncMock(return_value=ToolResult(status="succeeded"))
+        cache = None
+        if network_kind == "cache_validation":
+            invocation = invocation.model_copy(
+                update={"cache_policy": ToolReadCachePolicy(ttl_seconds=60)}
+            )
+            cache = AsyncMock(spec=ToolCacheStore)
+            key = read_cache_key(plugin, definition, ARGUMENTS, invocation)
+            cache.get.return_value = fetched_result(success, key, invocation)
+        if network_kind is not None:
+            await stopped_owner(platform, definition, invocation)
+        end_invocation(platform, invocation.invocation_id)
+        closed = platform.get_evidence(invocation.operation_id)
+        prior_attempts = attempts(platform, invocation)
+        gateway = ToolGateway(ToolCatalog((plugin,)), transport, evidence, cache=cache)
+
+        rejected = await gateway.call(definition.tool_id, ARGUMENTS, invocation)
+
+        assert (rejected.status, rejected.code, rejected.retryable) == (
+            "failed",
+            "operation_cancelled",
+            False,
+        )
+        assert transport.calls == transport.queries == 0
+        transport.verify_release.assert_not_awaited()
+        assert platform.get_evidence(invocation.operation_id) == closed
+        assert attempts(platform, invocation) == prior_attempts
+        if network_kind is not None:
+            # A request already admitted before the terminal projection can still confirm.
+            await evidence.finish_attempt(invocation.operation_id, 1, success)
+            assert await gateway.call(definition.tool_id, ARGUMENTS, invocation) == success
+            assert transport.calls == transport.queries == 0
+        else:
+            assert closed is None
 
     asyncio.run(scenario())

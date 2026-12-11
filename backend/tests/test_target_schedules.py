@@ -10,13 +10,22 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
+from google.protobuf.duration_pb2 import Duration
 from pydantic import ValidationError
 from pydantic_ai.durable_exec.temporal import PydanticAIPlugin
 from sqlalchemy import create_engine, delete, event
 from sqlalchemy.orm import sessionmaker
 from temporalio import workflow
 from temporalio.activity import ActivityCancellationDetails
-from temporalio.client import ScheduleBackfill, ScheduleOverlapPolicy, WorkflowExecutionStatus
+from temporalio.api.workflowservice.v1 import RegisterNamespaceRequest
+from temporalio.client import (
+    Client,
+    ScheduleBackfill,
+    ScheduleOverlapPolicy,
+    WorkflowExecutionStatus,
+    WorkflowFailureError,
+)
+from temporalio.exceptions import ApplicationError as TemporalApplicationError
 from temporalio.service import RPCError, RPCStatusCode
 from temporalio.testing import ActivityEnvironment, WorkflowEnvironment
 from temporalio.worker import UnsandboxedWorkflowRunner, Worker
@@ -193,6 +202,35 @@ async def stack(stores):
             yield environment.client, TemporalScheduleService(
                 environment.client, schedule_store, task_queue(CORE)
             )
+
+
+@asynccontextmanager
+async def short_retention_stack(stores):
+    store, schedules, artifacts = stores
+    settings = {
+        "system.namespaceMinRetentionLocal": "1s",
+        "system.namespaceCacheRefreshInterval": "100ms",
+        "history.timerProcessorMaxPollInterval": "100ms",
+        "history.timerProcessorUpdateAckInterval": "100ms",
+        "history.retentionTimerJitterDuration": "0s",
+        "history.cacheTTL": "500ms",
+        "history.eventsCacheTTL": "500ms",
+    }
+    flags = [
+        arg
+        for key, value in settings.items()
+        for arg in ("--dynamic-config-value", f'{key}="{value}"')
+    ]
+    namespace = "schedule-retention"
+    async with await server(artifacts, dev_server_extra_args=flags) as env:
+        await env.client.workflow_service.register_namespace(
+            RegisterNamespaceRequest(
+                namespace=namespace, workflow_execution_retention_period=Duration(seconds=2)
+            )
+        )
+        client = Client(**(env.client.config() | {"namespace": namespace}))
+        async with worker(client, store):
+            yield client, TemporalScheduleService(client, schedules, task_queue(CORE))
 
 
 def test_schedule_definition_contract():
@@ -741,6 +779,126 @@ def fire_identity(schedule_id, trigger_id, scheduled_at):
         "engineWorkflowId": "fire-" + trigger_id,
         "engineRunId": "engine-" + trigger_id,
     }
+
+
+@pytest.mark.parametrize(
+    "operation,outcome",
+    [
+        ("wait", "succeeded"),
+        ("cleanup", "succeeded"),
+        ("projection", "succeeded"),
+        ("wait", "terminated"),
+        ("wait", "unprojected"),
+        ("cleanup", "unprojected"),
+        ("projection", "unprojected"),
+    ],
+)
+def test_fire_finishes_without_restarting_when_engine_history_is_removed(
+    stores, operation, outcome
+):
+    async def scenario():
+        store, schedules, _ = stores
+        async with short_retention_stack(stores) as (client, service):
+            configured = definition()
+            record = await service.save(configured)
+            launches = LaunchService(store, StaticCore())
+            engine = TemporalRunEngine(client, StaticCore())
+            activities = TemporalScheduleActivities(launches, store, engine, schedules)
+            fire = fire_identity(record.id, "expired-run", datetime.now(UTC))
+            launch = await ActivityEnvironment().run(
+                activities.launch_fire,
+                {**fire, "definition": configured.model_dump(mode="json", by_alias=True)},
+            )
+            run_id = launch["runId"]
+            if operation == "wait" and outcome == "succeeded":
+                # Another dispatcher holds the start command; NOT_FOUND here is not terminal.
+                with store.command_delivery("start:" + run_id) as pending:
+                    assert pending
+                    with pytest.raises(TemporalApplicationError) as waiting:
+                        await ActivityEnvironment().run(activities.wait_run, run_id)
+                    assert not waiting.value.non_retryable
+                assert schedules.list_fires(record.id)[0].status == "launched"
+
+            if outcome == "succeeded":
+                # The engine accepted the start, but the dispatcher did not acknowledge it.
+                await engine.start(store.get_run(run_id).spec)
+            else:
+                await CommandDispatcher(store, engine).dispatch_start(run_id)
+            handle = client.get_workflow_handle(run_id)
+            if outcome == "succeeded":
+                # The controlled fixture omits the real workflow's final projection.
+                store.project_run(run_id, "succeeded")
+                if operation == "projection":
+                    # The Run still counts for overlap until Temporal has actually closed it.
+                    assert await service.project_fires() == {
+                        "examined": 1,
+                        "projected": 0,
+                        "unavailable": 0,
+                    }
+                await release(client, run_id)
+                assert await handle.result() == {"status": "succeeded"}
+                error = None
+            else:
+                await handle.terminate("test history retention")
+                with pytest.raises(WorkflowFailureError):
+                    await handle.result()
+                if outcome == "terminated":
+                    error = "engine_execution_terminated"
+                    store.project_run(run_id, "failed", error_code=error)
+                else:
+                    error = "engine_history_unavailable"
+
+            async def no_history():
+                try:
+                    await handle.result()
+                except WorkflowFailureError:
+                    return False
+                except RPCError as exc:
+                    assert exc.status == RPCStatusCode.NOT_FOUND
+                    return True
+                return False
+
+            await until(no_history)
+            assert schedules.list_fires(record.id)[0].status == "launched"
+            if operation == "wait":
+                attempt = ActivityEnvironment().run(activities.wait_run, run_id)
+                if error is None:
+                    await asyncio.wait_for(attempt, 15)
+                else:
+                    with pytest.raises(TemporalApplicationError) as waiting:
+                        await asyncio.wait_for(attempt, 15)
+                    assert waiting.value.non_retryable
+                    assert waiting.value.type == (
+                        "scheduled_run_failed" if outcome == "terminated" else error
+                    )
+            elif operation == "cleanup":
+                await asyncio.wait_for(ActivityEnvironment().run(activities.cancel_run, fire), 15)
+            else:
+                assert await service.project_fires() == {
+                    "examined": 1,
+                    "projected": 1,
+                    "unavailable": 0,
+                }
+
+            (finished,) = schedules.list_fires(record.id)
+            assert (finished.run_id, finished.status, finished.error_code) == (
+                run_id,
+                "succeeded" if error is None else "failed",
+                error,
+            )
+            (run,) = store.list_runs()
+            assert run.id == run_id
+            if outcome == "unprojected":
+                assert run.status == "queued" and run.finished_at is None
+            # A missing start acknowledgment cannot recreate the expired execution.
+            assert await CommandDispatcher(store, engine).dispatch_once() == {
+                "delivered": int(outcome == "succeeded" and operation == "projection"),
+                "failed": 0,
+            }
+            assert await asyncio.wait_for(no_history(), 15)
+            assert store.pending_commands() == []
+
+    asyncio.run(scenario())
 
 
 def test_fire_cleanup_ends_without_an_engine_run_to_stop(stores):

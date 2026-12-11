@@ -2,11 +2,15 @@
 
 import asyncio
 import os
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from queue import Queue
+from threading import Event
+from time import monotonic, sleep
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 from temporalio.client import WorkflowExecutionStatus
 from temporalio.testing import WorkflowEnvironment
@@ -218,17 +222,7 @@ def test_temporal_terminal_mapping_uses_only_observed_facts(engine_status, expec
     assert fact.output == ({"answer": "confirmed"} if expected_status == "succeeded" else None)
 
 
-@pytest.mark.parametrize(
-    "begun, call_outcome, operation_outcome",
-    [
-        (False, ("cancelled", "cancelled"), ("pending", 0)),
-        (True, ("unknown", "engine_stopped_result_unconfirmed"), ("unknown", 1)),
-    ],
-)
-def test_engine_stop_cancels_a_write_only_if_it_was_never_sent(
-    store, begun, call_outcome, operation_outcome
-):
-    run_id = create_run(store)
+def reserve_write(store, run_id):
     store.record_evidence_batch(
         [
             ExecutionEvidence(id="node", run_id=run_id, node_id="n", kind="node", status="running"),
@@ -244,8 +238,8 @@ def test_engine_stop_cancels_a_write_only_if_it_was_never_sent(
     )
     evidence = PostgresToolEvidenceStore(store.session_factory)
 
-    async def reserve_write():
-        await evidence.reserve_operation(
+    asyncio.run(
+        evidence.reserve_operation(
             ToolOperationRecord(
                 context=ToolInvocationContext(
                     run_id=run_id,
@@ -260,11 +254,25 @@ def test_engine_stop_cancels_a_write_only_if_it_was_never_sent(
                 arguments={"report": "once"},
             )
         )
-        if begun:
-            # The request may reach the plugin once its attempt is recorded.
-            await evidence.begin_attempt("write", "execute")
+    )
+    return evidence
 
-    asyncio.run(reserve_write())
+
+@pytest.mark.parametrize(
+    "begun, call_outcome, operation_outcome",
+    [
+        (False, ("cancelled", "cancelled"), ("pending", 0)),
+        (True, ("unknown", "engine_stopped_result_unconfirmed"), ("unknown", 1)),
+    ],
+)
+def test_engine_stop_cancels_a_write_only_if_it_was_never_sent(
+    store, begun, call_outcome, operation_outcome
+):
+    run_id = create_run(store)
+    evidence = reserve_write(store, run_id)
+    if begun:
+        # The request may reach the plugin once its attempt is recorded.
+        asyncio.run(evidence.begin_attempt("write", "execute"))
     # A terminated Run runs no more workflow code, so no Agent closes the call.
     fact = EngineTerminalFact(
         status="failed", finished_at=datetime.now(UTC), error_code="engine_execution_terminated"
@@ -277,3 +285,48 @@ def test_engine_stop_cancels_a_write_only_if_it_was_never_sent(
     operation = asyncio.run(evidence.get_operation("write"))
     assert (operation.status, operation.attempts) == operation_outcome
     assert store.get_run(run_id).has_unknown_effects is begun
+
+
+def test_engine_stop_projects_attempt_committed_while_it_waits(store, monkeypatch):
+    run_id = create_run(store)
+    evidence = reserve_write(store, run_id)
+    locked = Queue[int]()
+    release = Event()
+    original_locked_operation = evidence._locked_operation
+
+    def pause_with_operation_lock(session, operation_id):
+        operation = original_locked_operation(session, operation_id)
+        locked.put(session.scalar(text("SELECT pg_backend_pid()")))
+        assert release.wait(timeout=10)
+        return operation
+
+    monkeypatch.setattr(evidence, "_locked_operation", pause_with_operation_lock)
+    fact = EngineTerminalFact(
+        status="failed", finished_at=datetime.now(UTC), error_code="engine_execution_terminated"
+    )
+    blocked = text(
+        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database()"
+        " AND :begin_pid = ANY(pg_blocking_pids(pid)))"
+    )
+    with ThreadPoolExecutor(max_workers=2) as threads:
+        attempt = threads.submit(lambda: asyncio.run(evidence.begin_attempt("write", "execute")))
+        try:
+            begin_pid = locked.get(timeout=5)
+            projection = threads.submit(store.project_engine_terminal, run_id, fact)
+            with store.session_factory() as session:
+                session.connection(execution_options={"isolation_level": "AUTOCOMMIT"})
+                deadline = monotonic() + 5
+                # Both the row lock and the advisory lock are visible to the database observer.
+                while not session.scalar(blocked, {"begin_pid": begin_pid}):
+                    assert not projection.done() and monotonic() < deadline
+                    sleep(0.01)
+        finally:
+            release.set()
+        assert attempt.result(timeout=10) == 1
+        assert projection.result(timeout=10)
+
+    assert store.get_run(run_id).status == "failed"
+    network = store.get_evidence("write:attempt:1")
+    assert network.status == "unknown"
+    assert network.error_code == "engine_stopped_result_unconfirmed"
+    assert network.finished_at == fact.finished_at

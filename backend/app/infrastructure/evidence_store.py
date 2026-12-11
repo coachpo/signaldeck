@@ -18,7 +18,7 @@ from app.domain.tool_contracts import ToolOperationRecord, ToolResult
 from app.infrastructure.artifact_store import ArtifactStore
 from app.infrastructure.evidence_payloads import execution_value, persist_value
 from app.infrastructure.evidence_records import EvidenceStore as EvidenceStore
-from app.infrastructure.evidence_records import save_evidence
+from app.infrastructure.evidence_records import lock_running_invocation, save_evidence
 from app.infrastructure.platform_models import EvidenceRow, OperationRow
 from app.infrastructure.platform_transactions import lock_identity
 
@@ -177,6 +177,15 @@ class PostgresToolEvidenceStore:
     def _reserve_operation(self, operation: ToolOperationRecord) -> bool:
         context = operation.context
         with self.session_factory() as session, session.begin():
+            if session.get(OperationRow, context.operation_id) is not None:
+                # Returning a previously confirmed result does not admit new work.
+                return False
+            if not lock_running_invocation(session, context.run_id, context.invocation_id):
+                raise ApplicationError(
+                    "operation_cancelled",
+                    "Ended invocation cannot reserve an operation",
+                    status=409,
+                )
             lock_identity(session, "evidence:" + context.operation_id)
             if session.get(OperationRow, context.operation_id) is not None:
                 return False
@@ -222,6 +231,22 @@ class PostgresToolEvidenceStore:
                 "attempt_kind_invalid", "Unsupported network attempt", status=400
             )
         with self.session_factory() as session, session.begin():
+            # Ownership is immutable. Resolve it without taking the child lock first.
+            owner = session.execute(
+                select(EvidenceRow.run_id, EvidenceRow.parent_id)
+                .join(OperationRow, EvidenceRow.id == OperationRow.id)
+                .where(EvidenceRow.id == operation_id)
+            ).one_or_none()
+            if owner is None:
+                raise ApplicationError(
+                    "operation_not_found", "Operation is unavailable", status=404
+                )
+            run_id, invocation_id = owner
+            assert invocation_id is not None
+            if not lock_running_invocation(session, run_id, invocation_id):
+                raise ApplicationError(
+                    "operation_cancelled", "Ended invocation cannot begin an attempt", status=409
+                )
             row, operation = self._locked_operation(session, operation_id)
             if operation.status == "succeeded":
                 raise ApplicationError(
@@ -329,13 +354,18 @@ class PostgresToolEvidenceStore:
                     "operation_result_conflict", "Successful operation is immutable", status=409
                 )
             return
+        evidence_row = session.get(EvidenceRow, operation.context.operation_id)
+        assert evidence_row is not None
+        evidence = ExecutionEvidence.model_validate(evidence_row.payload)
+        if evidence.status == "cancelled":
+            # A pre-attempt exit, such as a deadline, cannot replace a never-sent cancellation.
+            raise ApplicationError(
+                "operation_cancelled", "Cancelled operation cannot record a result", status=409
+            )
         status = "unknown" if result.status == "not_found" else result.status
         row.payload = self._encode_operation(
             operation.model_copy(update={"status": status, "result": result})
         )
-        evidence_row = session.get(EvidenceRow, operation.context.operation_id)
-        assert evidence_row is not None
-        evidence = ExecutionEvidence.model_validate(evidence_row.payload)
         # A retryable failure is still unresolved at the logical operation boundary.
         evidence_status = "unknown" if result.retryable and status == "failed" else status
         save_evidence(

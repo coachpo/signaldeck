@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useUnsavedWork } from "@/hooks/use-unsaved-work";
-import { scheduleDrafts, scheduleTriggerDrafts, scheduleConfigKey, forgetSchedule } from "./schedule-drafts";
+import { scheduleDrafts, scheduleTriggerDrafts, scheduleConfigKey, forgetSchedule, isScheduleNotFound } from "./schedule-drafts";
 import { Link, useNavigate, useParams, useLocation } from "react-router";
 import { ApiRequestError } from "@/lib/api-client";
 import { randomUUID } from "@/lib/random-uuid";
@@ -43,21 +43,13 @@ export function SchedulePage() {
   const query = usePlatformSchedule(scheduleId);
   if (scheduleId && query.isPending)
     return <InventoryStatePanel title="正在读取安排…" />;
-  // A schedule read before is no longer found once its deletion has taken effect.
-  if (query.data && query.error instanceof ApiRequestError && query.error.status === 404)
-    return <DeletedSchedule key={query.data.id} id={query.data.id} />;
   if (scheduleId && !query.data)
     return (
       <RequestError error={query.error} retry={() => void query.refetch()} />
     );
-  return <ScheduleEditor key={scheduleId ?? "new"} schedule={query.data} reload={query.refetch} />;
+  return <ScheduleEditor key={scheduleId ?? "new"} schedule={query.data} deleted={isScheduleNotFound(query.error)} reload={query.refetch} />;
 }
-function DeletedSchedule({ id }: { id: string }) {
-  // A run request sent before the deletion may still have started a task.
-  const [runUncertain] = useState(() => scheduleTriggerDrafts.has(id));
-  useEffect(() => {
-    forgetSchedule(id);
-  }, [id]);
+function DeletedSchedule({ runUncertain }: { runUncertain: boolean }) {
   return (
     <InventoryStatePanel
       title="安排已删除"
@@ -77,7 +69,7 @@ export interface ScheduleInput {
   executionOptions?: ExecutionOptions;
   name?: string;
 }
-function ScheduleEditor({ schedule, reload }: { schedule?: Schedule; reload: () => Promise<{ data?: Schedule }> }) {
+function ScheduleEditor({ schedule, deleted, reload }: { schedule?: Schedule; deleted: boolean; reload: () => Promise<{ data?: Schedule }> }) {
   const { timeZone } = useDisplayMode();
   const location = useLocation();
   const inherited = (location.state as { scheduleInput?: ScheduleInput } | null)
@@ -115,16 +107,18 @@ function ScheduleEditor({ schedule, reload }: { schedule?: Schedule; reload: () 
   const [triggerId, setTriggerId] = useState(() => restored?.triggerId ?? scheduleTriggerDrafts.get(schedule?.id ?? "") ?? randomUUID());
   const [triggerUncertain, setTriggerUncertain] = useState(restored?.triggerUncertain ?? scheduleTriggerDrafts.has(schedule?.id ?? ""));
   const changed = scheduleConfigKey(draft) !== savedValue;
+  const deletionRequested = deleted || !!schedule?.desiredDeleted;
   // A deleted schedule can no longer be saved, so edits left on the page are discarded.
-  const edited = !schedule?.desiredDeleted && (changed || parametersDirty);
-  const unsaved = !schedule?.desiredDeleted && (changed || parametersDirty || creationUncertain || triggerUncertain);
+  const edited = !deletionRequested && (changed || parametersDirty);
+  const unsaved = !deletionRequested && (changed || parametersDirty || creationUncertain || triggerUncertain);
   useUnsavedWork(unsaved);
   useEffect(() => {
-    if (unsaved) scheduleDrafts.set(draftKey, { value: draft, savedValue, creationUncertain, triggerId, triggerUncertain });
+    if (deletionRequested) forgetSchedule(draftKey);
+    else if (unsaved) scheduleDrafts.set(draftKey, { value: draft, savedValue, creationUncertain, triggerId, triggerUncertain });
     else scheduleDrafts.delete(draftKey);
-    // A deleted schedule's run request can no longer be confirmed, so its identity is not kept.
-    if (schedule?.desiredDeleted) scheduleTriggerDrafts.delete(schedule.id);
-  }, [draftKey, draft, savedValue, creationUncertain, triggerId, triggerUncertain, unsaved, schedule?.desiredDeleted, schedule?.id]);
+  }, [draftKey, draft, savedValue, creationUncertain, triggerId, triggerUncertain, unsaved, deletionRequested]);
+  // Keep the warning in this view even though there is no longer a request to retry.
+  if (deleted) return <DeletedSchedule runUncertain={triggerUncertain} />;
   const pkg = packages.data?.items.find((p) => p.key === draft.packageKey);
   const workflow = pkg?.definition.workflows[draft.workflowKey];
   const set = <K extends keyof ScheduleConfig>(

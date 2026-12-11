@@ -1,8 +1,11 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router";
 import { afterEach, expect, it, vi } from "vitest";
 import { stubInsecureContext } from "@/test/insecure-context";
+import { hasRetainedWork } from "@/lib/retained-work";
+import { queryKeys } from "@/lib/query-keys";
+import type { Schedule, ScheduleConfig } from "@/lib/types/workflow-platform";
 import { SchedulesPage } from "./schedule-list";
 import { scheduleDrafts, scheduleTriggerDrafts } from "./schedule-drafts";
 
@@ -22,7 +25,7 @@ function stubSchedules(trigger: (body: { triggerId: string }) => Response) {
     throw new Error(`Unexpected ${url}`);
   }));
 }
-const schedulesPage = () => <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })}>
+const schedulesPage = (client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })) => <QueryClientProvider client={client}>
   <MemoryRouter><SchedulesPage /></MemoryRouter>
 </QueryClientProvider>;
 it("retains an uncertain manual execution through leaving and returning", async () => {
@@ -101,7 +104,7 @@ it("shows a stored deletion that has not taken effect as still being deleted, wi
   expect(screen.queryByText(/再次保存/)).not.toBeInTheDocument();
   expect(screen.queryByText(/启用尚未确认/)).not.toBeInTheDocument();
 });
-const listedSchedule = {
+const listedSchedule: Schedule = {
   id: "s-1", name: "每天整理", packageKey: "p-1", workflowKey: "w-1", parameters: {},
   cron: "0 9 * * *", timeZone: "UTC", overlapPolicy: "skip", catchupWindowSeconds: 60, paused: false,
   revision: 1, syncedRevision: 1, syncStatus: "synced", syncErrorCode: null, desiredDeleted: false,
@@ -155,4 +158,65 @@ it("keeps a sent run request unconfirmed when confirming it finds the schedule's
   expect(screen.getByText(/任务可能已经开始/)).toBeVisible();
   expect(screen.getByRole("link", { name: "查看结果" })).toHaveAttribute("href", "/runs?origin=schedule");
   await waitFor(() => expect(scheduleTriggerDrafts.has("s-1")).toBe(false));
+});
+
+const retainScheduleDraft = (key: string, value: ScheduleConfig, creationUncertain = false) =>
+  scheduleDrafts.set(key, { value, savedValue: "", creationUncertain, triggerId: "unused", triggerUncertain: false });
+
+it("releases retained work after fresh reads confirm missing schedules were deleted", async () => {
+  const other = { ...listedSchedule, id: "s-2" };
+  retainScheduleDraft(other.id, { ...other, name: "未保存的名称" });
+  scheduleTriggerDrafts.set(listedSchedule.id, "sent-request");
+  expect(hasRetainedWork()).toBe(true);
+
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 15_000 } } });
+  client.setQueryData(queryKeys.platform.schedules.detail(listedSchedule.id), listedSchedule);
+  client.setQueryData(queryKeys.platform.schedules.detail(other.id), other);
+  const requested: string[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+    if (url.endsWith("/workflow-packages") || url.endsWith("/schedules")) return json({ items: [] });
+    if (url.endsWith("/schedules/s-1") || url.endsWith("/schedules/s-2")) {
+      requested.push(url.split("/").at(-1)!);
+      return json({ code: "schedule_not_found", message: "Schedule is unavailable" }, 404);
+    }
+    throw new Error(`Unexpected ${url}`);
+  }));
+
+  render(schedulesPage(client));
+  expect(await screen.findByText("暂无自动执行安排")).toBeVisible();
+  await waitFor(() => expect(hasRetainedWork()).toBe(false));
+  expect(requested.sort()).toEqual(["s-1", "s-2"]);
+});
+
+it.each([200, 404])("retains a new draft and reuses a trigger identity when absence is not confirmed (detail %i)", async (status) => {
+  retainScheduleDraft("new:null", { ...listedSchedule, id: undefined, creationId: "creation-request" }, true);
+  scheduleTriggerDrafts.set(listedSchedule.id, "sent-request");
+  let listed = false;
+  const checked: string[] = [];
+  const triggered: unknown[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (url: string, options?: RequestInit) => {
+    if (url.endsWith("/schedules")) return json({ items: listed ? [listedSchedule] : [] });
+    if (url.endsWith("/workflow-packages") || url.endsWith("/fires")) return json({ items: [] });
+    if (url.endsWith("/preview")) return json({ scope: "applied", paused: false,
+      timeZone: "UTC", times: [], observedAt: "2026-09-12T08:00:00Z", desiredRevision: 1, syncedRevision: 1 });
+    if (url.endsWith("/schedules/s-1/trigger")) {
+      const body = JSON.parse(String(options?.body));
+      triggered.push(body);
+      return json({ triggerId: body.triggerId, status: "accepted" });
+    }
+    checked.push(url.split("/").at(-1)!);
+    return status === 200 ? json(listedSchedule) : json({ code: "route_not_found", message: "No route" }, 404);
+  }));
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(schedulesPage(client));
+  expect(await screen.findByText("暂无自动执行安排")).toBeVisible();
+  await waitFor(() => expect(checked).toEqual(["s-1"]));
+
+  listed = true;
+  await act(() => client.refetchQueries({ queryKey: queryKeys.platform.schedules.list() }));
+  fireEvent.click(await screen.findByRole("button", { name: "确认执行请求" }));
+  expect(await screen.findByText("已请求执行，打开安排可跟进结果。")).toBeVisible();
+  expect(triggered).toEqual([{ triggerId: "sent-request" }]);
+  expect(hasRetainedWork()).toBe(true);
+  expect(checked).toEqual(["s-1"]);
 });

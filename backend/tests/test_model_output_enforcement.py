@@ -27,6 +27,10 @@ class EvidenceMemory:
     def record_evidence(self, evidence):
         self.rows[evidence.id] = evidence
 
+    def begin_model_attempt(self, model, network):
+        self.record_evidence_batch([model, network])
+        return True
+
     def record_evidence_batch(self, evidence):
         for row in evidence:
             self.record_evidence(row)

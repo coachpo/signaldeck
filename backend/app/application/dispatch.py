@@ -19,7 +19,7 @@ class CommandStore(Protocol):
 
     def reject_run_admission(self, command_id: str, error_code: str) -> None: ...
 
-    def command_rejection(self, command_id: str) -> str | None: ...
+    def start_admission(self, run_id: str) -> tuple[bool, str | None]: ...
 
 
 class AdmissionRejected(Exception):
@@ -31,7 +31,7 @@ class AdmissionRejected(Exception):
 class ExecutionEngine(Protocol):
     async def start(self, spec: ResolvedRunSpec) -> None: ...
 
-    async def cancel(self, run_id: str) -> None: ...
+    async def cancel(self, run_id: str, *, start_admitted: bool) -> None: ...
 
 
 class CommandDispatcher:
@@ -59,7 +59,7 @@ class CommandDispatcher:
 
     async def _deliver(self, command_id: str, run_id: str, kind: str) -> bool:
         with self.store.command_delivery(command_id) as pending:
-            rejection = self.store.command_rejection("start:" + run_id)
+            start_admitted, rejection = self.store.start_admission(run_id)
             if kind == "start" and rejection:
                 raise AdmissionRejected(rejection)
             if not pending:
@@ -70,9 +70,12 @@ class CommandDispatcher:
                     run = self.store.get_run(run_id)
                     if run is None:
                         raise LookupError("Run snapshot is unavailable")
-                    await self.engine.start(run.spec)
+                    # The engine's workflow ID only prevents duplicates within retention.
+                    # An advanced Run projection proves a previous delivery started work.
+                    if run.status == "queued":
+                        await self.engine.start(run.spec)
                 elif not rejection:
-                    await self.engine.cancel(run_id)
+                    await self.engine.cancel(run_id, start_admitted=start_admitted)
                 self.store.acknowledge_command(command_id)
                 return True
             except AdmissionRejected as exc:

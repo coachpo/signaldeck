@@ -101,23 +101,7 @@ class GatewayModel(Model):
             started_at=datetime.now(UTC),
             metadata=binding_metadata,
         )
-        await asyncio.to_thread(store.record_evidence, evidence)
         attempt = activity.info().attempt
-        for earlier in range(1, attempt):
-            interrupted = await asyncio.to_thread(
-                store.get_evidence, f"{model_id}:attempt:{earlier}"
-            )
-            if interrupted is not None and interrupted.status == "running":
-                await asyncio.to_thread(
-                    store.record_evidence,
-                    interrupted.model_copy(
-                        update={
-                            "status": "unknown",
-                            "error_code": "worker_interrupted",
-                            "finished_at": datetime.now(UTC),
-                        }
-                    ),
-                )
         network = ExecutionEvidence(
             id=f"{model_id}:attempt:{attempt}",
             run_id=context["runId"],
@@ -133,7 +117,8 @@ class GatewayModel(Model):
                 **binding_metadata,
             },
         )
-        await asyncio.to_thread(store.record_evidence, network)
+        if not await asyncio.to_thread(store.begin_model_attempt, evidence, network):
+            raise ApplicationError("model_cancelled", non_retryable=True)
         try:
             response, reported_usage = await self._request_io(
                 messages, settings, model_request_parameters, context

@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useUnsavedWork } from "@/hooks/use-unsaved-work";
-import { forgetSchedule, scheduleTriggerDrafts } from "./schedule-drafts";
+import { forgetSchedule, scheduleTriggerDrafts, useReconcileUnlistedScheduleDrafts } from "./schedule-drafts";
 import { ApiRequestError } from "@/lib/api-client";
 import { randomUUID } from "@/lib/random-uuid";
 import { Link } from "react-router";
@@ -173,6 +173,7 @@ function ScheduleRow({
 export function SchedulesPage() {
   const schedules = usePlatformSchedules();
   const packages = usePackages();
+  useReconcileUnlistedScheduleDrafts(schedules.isSuccess ? schedules.data.items : undefined, schedules.dataUpdatedAt);
   return (
     <InventoryPageShell
       pageContext={{

@@ -7,10 +7,12 @@ from sqlalchemy.orm import Mapped, Session, mapped_column, sessionmaker
 
 from app.domain.execution import ApplicationError
 from app.domain.schedules import ScheduleFireRecord
-from app.infrastructure.platform_models import CommandRow, PlatformBase, RunRow
+from app.infrastructure.platform_models import PlatformBase, RunRow
+from app.infrastructure.platform_run_store import read_start_admission
 from app.infrastructure.platform_transactions import lock_identity
 
 _TERMINAL = {"launch_failed", "succeeded", "failed", "cancelled"}
+RUN_HISTORY_UNAVAILABLE = "engine_history_unavailable"
 
 
 class ScheduleFireRow(PlatformBase):
@@ -52,11 +54,9 @@ class ScheduleFireStore:
                 select(RunRow.id).where(RunRow.launch_id == "schedule-fire:" + trigger_id)
             )
 
-    def admission_failure(self, run_id: str) -> str | None:
+    def start_admission(self, run_id: str) -> tuple[bool, str | None]:
         with self.sessions() as session:
-            return session.scalar(
-                select(CommandRow.rejection_code).where(CommandRow.id == "start:" + run_id)
-            )
+            return read_start_admission(session, run_id)
 
     def launched(self, trigger_id: str, run_id: str) -> None:
         with self.sessions() as session, session.begin():
@@ -102,6 +102,33 @@ class ScheduleFireStore:
             if row.status in _TERMINAL and (row.status, row.error_code) != (status, error_code):
                 raise ApplicationError("fire_result_conflict", "Fire result differs", status=409)
             row.status, row.error_code, row.updated_at = status, error_code, datetime.now(UTC)
+
+    def finish_without_history(
+        self, run_id: str, *, start_admitted: bool
+    ) -> ScheduleFireRecord | None:
+        """Use durable evidence when Temporal reports the execution absent."""
+        with self.sessions() as session, session.begin():
+            row = session.scalar(
+                select(ScheduleFireRow).where(ScheduleFireRow.run_id == run_id).with_for_update()
+            )
+            if row is None:
+                return None
+            if row.status in _TERMINAL:
+                return ScheduleFireRecord.model_validate(row)
+            run = session.execute(
+                select(RunRow.status, RunRow.error_code).where(
+                    RunRow.id == run_id, RunRow.status.in_(("succeeded", "failed", "cancelled"))
+                )
+            ).one_or_none()
+            if run is not None:
+                row.status, row.error_code = run.status, run.error_code
+            elif start_admitted:
+                # The fire failed to obtain an outcome; the Run's outcome remains unconfirmed.
+                row.status, row.error_code = "failed", RUN_HISTORY_UNAVAILABLE
+            else:
+                return None
+            row.updated_at = datetime.now(UTC)
+            return ScheduleFireRecord.model_validate(row)
 
     def unfinished(self, limit: int = 100) -> list[ScheduleFireRecord]:
         with self.sessions() as session:

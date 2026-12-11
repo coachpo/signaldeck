@@ -110,7 +110,7 @@ class ReportedModelUsage:
 
 
 class UsageTolerantChatModel(OpenAIChatModel):
-    def _process_response(self, response: ChatCompletion | str) -> ModelResponse:
+    def _process_response(self, response: ChatCompletion | str, **options: bool) -> ModelResponse:
         # The Chat SDK requires every usage counter whenever usage is present.
         # Partial accounting is valid for an output-only budget. Keep unknowns
         # in ReportedModelUsage; SDK counters are only internal loop arithmetic.
@@ -120,8 +120,10 @@ class UsageTolerantChatModel(OpenAIChatModel):
                 token_count(raw.get(key)) is None
                 for key in ("prompt_tokens", "completion_tokens", "total_tokens")
             ):
-                result = super()._process_response(response.model_copy(update={"usage": None}))
+                result = super()._process_response(
+                    response.model_copy(update={"usage": None}), **options
+                )
                 result.usage.input_tokens = token_count(raw.get("prompt_tokens")) or 0
                 result.usage.output_tokens = token_count(raw.get("completion_tokens")) or 0
                 return result
-        return super()._process_response(response)
+        return super()._process_response(response, **options)
