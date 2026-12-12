@@ -1,14 +1,14 @@
 # SignalDeck 架构
 
-SignalDeck 是模块化单体加独立业务插件。工作流是依据[版本化合同](docs/workflow-contract.md)读取的包数据，不是平台模块。Core、前端、构建和测试都不引用 `demo/`。
+工作流是依据[版本化合同](docs/workflow-contract.md)读取的包数据，不是平台模块。Core、前端、构建和测试都不引用 `demo/`。
 
 ## 模块与部署边界
 
 | 模块 | 职责与依赖方向 |
 | --- | --- |
-| [Core](backend/ARCHITECTURE.md) | FastAPI 接受任务与配置；PostgreSQL 保存定义、启动命令、查询投影和运行证据；dispatcher 投递命令；固定 Core 制品的 Worker 随 Temporal 历史执行 DAG。查询投影只接收事实，不能调度执行。 |
+| [Core](backend/README.md) | FastAPI 接受任务与配置；PostgreSQL 保存定义、启动命令、查询投影和运行证据；dispatcher 投递命令；固定 Core 制品的 Worker 随 Temporal 历史执行 DAG。查询投影只接收事实，不能调度执行。 |
 | [前端](frontend/ARCHITECTURE.md) | React SPA 解释通用工作流字段与结果合同。通过同源网关访问 Core 和受信插件挂载；插件业务页面不编入主站路由。 |
-| [独立插件](plugins/README.md) | [Finance](plugins/finance/README.md) 拥有格式、报告和金融数据；[Notes](plugins/notes/README.md) 拥有笔记与只读资料页；[Digital Oracle](plugins/digital_oracle/) 提供无状态研究工具。插件共用窄 MCP runtime，互不导入，不导入 Core 或读取 Core 私有表。 |
+| [独立插件](docs/plugins.md) | [Finance](plugins/finance/README.md) 拥有格式、报告和金融数据；[Notes](plugins/notes/README.md) 拥有笔记与只读资料页；[Digital Oracle](plugins/digital_oracle/) 提供无状态研究工具。插件共用窄 MCP runtime，互不导入，不导入 Core 或读取 Core 私有表。 |
 | [部署与工具](docs/operations.md) | 同一个应用镜像承载 API、dispatcher、worker 与插件角色；角色在不同进程中运行，插件保有独立制品、环境和升级时序。PostgreSQL 与 Temporal Server 独立于应用镜像。 |
 
 ## 执行、读取和存储

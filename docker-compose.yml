@@ -1,5 +1,3 @@
-# Local/demo stack. One built image serves every role; dedicated host data
-# never reuses legacy volumes.
 x-core-environment: &core-environment
   SIGNALDECK_RUNTIME_MODE: local
   SIGNALDECK_PLUGIN_MOUNTS_FILE: /etc/signaldeck/plugin-mounts.json

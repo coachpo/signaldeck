@@ -113,7 +113,7 @@ def render(data):
     lines += [
         "",
         "完整样本、各阶段检查结果、版本、源文件 SHA-256 清单见同目录 `metrics.json`。",
-        "消融开关、控制条件及复现入口见 `backend/experiments/ablation/README.md`。",
+        "消融开关、控制条件及复现入口见 `backend/docs/ablation.md`。",
         "",
     ]
     return "\n".join(lines)

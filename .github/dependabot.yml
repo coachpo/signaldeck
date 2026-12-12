@@ -31,7 +31,7 @@ updates:
       plugins-minor-patch:
         update-types: [minor, patch]
     ignore:
-      # Plugin code is tested only in the backend environment; keep FastAPI in step.
+      # Keep plugin FastAPI aligned with the backend; see CONTRIBUTING.md.
       - dependency-name: fastapi
         versions: [">=0.137"]
 

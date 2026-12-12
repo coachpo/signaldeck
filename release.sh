@@ -16,12 +16,11 @@ usage() {
     cat <<'EOF'
 Usage: ./release.sh [--dry-run] [--yes] <patch|minor|major|X.Y.Z>
 
-Examples:
+Example:
   ./release.sh patch --dry-run
-  ./release.sh 0.3.0 --yes
 
 Options:
-  --dry-run  Preview file changes and git commands without modifying files.
+  --dry-run  Preview without changing files. Still queries origin for the tag.
   --yes      Skip the interactive confirmation prompt.
 
 Behavior:
@@ -33,9 +32,7 @@ Behavior:
   5. Commit, tag vX.Y.Z, and push main and the tag. The tag publishes images only
      after CI passes on the release commit; this script does not deploy.
 
-Dry-run notes:
-  - previews the monorepo release flow without changing files
-  - skips clean/main/current-origin guards so the flow can be inspected from feature branches
+Dry runs skip the clean-tree, main-branch and current-origin checks.
 EOF
 }
 

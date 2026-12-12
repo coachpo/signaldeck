@@ -2,8 +2,6 @@
 
 ## Drill (non-destructive)
 
-`signaldeck_restore_check.py execute` proves a backup is usable without touching the live stack:
-
 1. Validate the manifest path, the complete artifact set, every artifact hash against the manifest and `SHA256SUMS`, and the preflight hash.
 2. Start a networkless container of the manifest's exact PostgreSQL image, create each owner role and database, and restore every dump with `pg_restore --single-transaction --exit-on-error --no-owner --no-acl --role=<owner>`.
 3. For a quiesced backup, require the restored application row counts to equal the manifest; list every volume archive and require its recorded entry count.
@@ -11,7 +9,7 @@
 
 ## Switching a live instance (explicit authorization only)
 
-There is no script for this; it replaces live state and needs a current, explicit decision naming the manifest. Keep every original instead of dropping it:
+There is no script for this; it replaces live state and needs a current, explicit decision naming the manifest. Keep every original instead of dropping it: The external stack’s `deploy.sh` behavior is unverified here; check its version and persistence rules before switching.
 
 1. Run the drill on the chosen manifest and record the current image references, pins and row counts with `$signaldeck-ops-inspect --host <host> --project <project>`.
 2. Stop every writer: `docker compose --env-file <env> -f <compose> stop app dispatcher worker temporal` and the plugin services.

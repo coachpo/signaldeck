@@ -1,63 +1,63 @@
 # 工作流示例
 
-These standalone `signaldeck.workflowPackage/v2` examples are not platform components, bundled defaults or test fixtures ([decoupling principle](product.md#工作流与平台解耦原则)). Import a selected file through Workflow Packages or the [public import API](workflow-contract.md#独立数据导入与分发), configure its resources, then choose a workflow in the task catalog and fill in its inputs.
+示例[独立于平台](product.md#工作流与平台解耦原则)，不会随启动安装。任选一份 YAML，使用工作流包界面或[导入 API](workflow-contract.md#独立数据导入与分发)导入，按下表准备资源，再从任务目录选择工作流。
 
-| Package | Workflow (catalog name) | Result | Resources |
+| 包 | 工作流 | 保存内容 | 所需连接与插件 |
 | --- | --- | --- | --- |
-| [US equity research](../demo/us_equity_research.yaml) | `research` (美股多空研究) | Four analyst reports, a bounded bull/bear debate, independent risk review, a directional assessment and optional comparison with a supplied prior report, saved as a Finance report | Finance and Digital Oracle plugins; `finance-market-data`; `equity-research-model` |
-| [US equity research](../demo/us_equity_research.yaml) | `monitor` (美股证据变化监测) | Frozen observations and explicit evidence comparisons; deep research only on an initial baseline or material change | Finance and Digital Oracle plugins; `finance-market-data`; `equity-research-model` |
-| [Research notes](../demo/research_notes.yaml) | `research` (整理笔记) | Collection search, optional editing of conclusions and evidence-backed revisions, and an immutable note with source links | Notes plugin; `notes-workspace`; `research-model` |
-| [Research notes](../demo/research_notes.yaml) | `capture` (保存原文) | Original text saved verbatim as an immutable note, without a model | Notes plugin; `notes-workspace` |
-| [Watchlist K-line scan](../demo/watchlist_price_events.yaml) | `scan` (自选股 K 线扫描) | Low-frequency daily K-line events for every granted symbol, shown as a digest and saved as a Finance report when the newest completed session is the scan date and the window's event count reaches `minEvents` | Finance plugin 1.5.0 or later; `finance-market-data` |
+| [美国个股研究](../demo/us_equity_research.yaml) | 美股多空研究 | 有限多空讨论、独立风险复核、方向判断及可选的上次报告对比 | Finance、Digital Oracle、`finance-market-data`、`equity-research-model` |
+| [美国个股研究](../demo/us_equity_research.yaml) | 美股证据变化监测 | 观察快照与证据变化；首次有效基线或实质变化时另存深研究报告 | Finance、Digital Oracle、`finance-market-data`、`equity-research-model` |
+| [资料整理与归档](../demo/research_notes.yaml) | 整理笔记 | 带检索来源的不可变派生笔记 | Notes、`notes-workspace`、`research-model` |
+| [资料整理与归档](../demo/research_notes.yaml) | 保存原文 | 逐字归档，不调用模型 | Notes、`notes-workspace` |
+| [自选股扫描](../demo/watchlist_price_events.yaml) | 自选股 K 线扫描 | 已完成交易日的事件摘要，符合条件时存 Finance 报告 | 支持整表扫描的 Finance（1.5.0 起）、`finance-market-data` |
 
-The model-based workflows write in Chinese; a successful run confirms the data path, not the accuracy of the model's judgment ([verification boundary](platform-e2e.md#验证边界)).
+模型工作流要求中文输出。运行成功只证明数据链路，不证明[模型判断正确](platform-e2e.md#验证边界)。
 
-## Watchlist K-line scan
+## 自选股 K 线扫描
 
-Choose **自选股 K 线扫描** in the task catalog. The watchlist is the `allowedSymbols` scope of the `finance-market-data` connection: the scan covers every symbol there and fails with `price_events_watchlist_too_large` above 50 ([K-line contract](writing-extensions.md#finance-k-线事件合同)). The equity research workflows use the same connection, so every ticker added for research is scanned too. It needs Finance 1.5.0 or later and no model.
+自选股是 `finance-market-data` 的 `allowedSymbols`，与个股研究共用；为研究增加的证券也会被扫描。名单为空或超过 50 只会失败，见 [K 线事件合同](writing-extensions.md#finance-k-线事件合同)。
 
-The scan calls `price_events_lookup` without an explicit symbol list. Its five low-frequency rules are declared in the [scan package](../demo/watchlist_price_events.yaml); edit the package to change them.
+改规则须编辑[扫描包](../demo/watchlist_price_events.yaml)，不是修改平台默认值。
 
-The `save` node stores the Chinese digest as a Finance report only when the newest completed session is the scan date and the event count reaches `minEvents` (default 1). On a market holiday, a weekend or before 16:30 New York time, the newest session is an earlier one, so the run shows the digest and saves nothing; this keeps a daily schedule from repeating the previous session. `windowSessions` (default 1) sets how many recent sessions to report; use 5 for a weekly run.
+只有最新完成交易日是扫描当天，且窗口内事件总数达到 `minEvents` 才保存。休市或纽约时间 16:30 之前可看到先前交易日的摘要，但不重复保存；按周运行可把 `windowSessions` 设为 5。
 
-Create a repeat schedule for the workflow in the New York time zone on weekdays after 16:30, for example 16:45. Every fire is an ordinary run: its digest appears in the run history and its report, if any, opens from the result. SignalDeck sends no push notifications. Events describe past daily prices only.
+重复安排可选纽约时区工作日 16:45。到历史记录查看摘要和报告链接，不会另发推送。事件只描述历史价格。
 
-## Configure resources
+## 配置资源
 
-Both provided Compose stacks (`./start.sh` and `docker/compose.production.yml`) run a bootstrap step that registers the enabled plugins not yet installed and creates any missing default tool resource from [`docker/plugin-defaults.json`](../docker/plugin-defaults.json): `finance-market-data` (Finance, allowed symbols `MSFT` and `AAPL`) and `notes-workspace` (Notes, collection `research`). Independently deployed plugins need the same release descriptors and resources; see the [plugin guide](../plugins/README.md). Then:
+两套 Compose 只补缺失的默认插件与工具资源。自行登记时核对[默认授权](../docker/plugin-defaults.json)和[插件范围](plugins.md#资源范围)。
 
-- Create the model resource the package names, `equity-research-model` or `research-model`, with the provider's base URL and model ID, and enter its credential in the separate credential field, never in a package, prompt or resource scope. The dedicated equity connection lets its model service apply provider-native JSON output and its own reasoning settings without affecting other workflows; the packages carry no vendor-specific request options.
-- Add every researched ticker to `finance-market-data.config.scope.allowedSymbols`; the default scope does not include the example's default `NVDA`.
-- Live SEC data needs `EDGAR_CONTACT_EMAIL` in both the Finance and Oracle deployment environments, and FRED series need `FRED_API_KEY` in Oracle's; neither belongs in workflow input or YAML ([plugin guide](../plugins/README.md)).
+- 模型连接使用表中对应身份。凭据单独填写，不放进包、提示词或资源范围；单独的研究连接便于服务端隔离模型设置。
+- 研究标的须在 `finance-market-data` 的 `allowedSymbols` 中。新建草稿的默认标的 `NVDA` 不在默认授权里。
+- 访问 SEC 和 FRED 前分别核对[插件环境配置](plugins.md#外部数据配置)，不要把服务凭据填入业务输入。
 
-## US equity research
+## 美国个股研究
 
-`research` borrows the analyst, bull/bear discussion and final judgment structure from [TradingAgents](https://github.com/TauricResearch/TradingAgents) without reproducing it. It freezes its information cutoff, then collects structured SEC financial facts, completed daily market bars, dated news, FRED macro series and located original-document passages into one collection. Four analysts (market, company, macro and news/policy) read that collection, with at most two nodes running at once. Each side proposes at most three numbered arguments and answers every opposing argument once; the risk review and the adjudication address each argument by its identifier.
+行情、公司、宏观与新闻政策分析使用同一份冻结证据。多空双方各提最多三条论点，按编号逐项回应；风险复核和裁决再逐项处理。角色分工参考 [TradingAgents](https://github.com/TauricResearch/TradingAgents)。
 
-Finance validates the proposed claims and thresholds deterministically and saves one canonical body, which is also the stored and downloaded report; the model's narrative and stance stay marked as unverified inference. Contracts: [research evidence](writing-extensions.md#financeoracle-研究合同) and [discussion](writing-extensions.md#finance-研究争议合同).
+Finance 校验数值论断和阈值，保存与下载使用同一规范正文；模型叙述和方向仍是未核实的推断。见[研究证据](writing-extensions.md#financeoracle-研究合同)与[争议处理](writing-extensions.md#finance-研究争议合同)。
 
-`asOfDate` has no default: pass the US market (New York) date. A later date, such as a local date already a day ahead, is rejected when the scope is frozen (`research_date_is_in_the_future`). A new draft defaults to `NVDA` and three months (`horizonMonths` 1–24).
+- 按纽约日期填写 `asOfDate`，不能用已跨日的本地日期提交美国市场的未来日期。
 
-- Attribute supplied materials, keep reporting periods and units, and never include credentials. User-supplied evidence is unverified. A longer judgment horizon does not extend the collection window or provider history. Fields and limits are in the [research package](../demo/us_equity_research.yaml).
-- `includeSocial`, `includeInsider` and `includePrediction` are explicit opt-ins that default to off. Prediction research also needs up to three `events`, each with `venue` (`polymarket` or `kalshi`), the exact event or contract, a hypothesis and a reason. Missing optional evidence is disclosed without replacing the base research.
-- `includeHolders` and `includeEstimates` are separate opt-ins, also off by default. They read Yahoo's current holder structure and its current analyst consensus, target price and ratings, and reach the company analyst alone, as snapshots outside the shared evidence. The provider keeps no earlier versions, so a snapshot may post-date `asOfDate`, carries no `evidenceId` and can only support qualitative statements labelled as current; it never becomes a number, threshold or claim in the report, and the deterministic verification is unaffected.
-- `previousReport` takes a pasted earlier report with its subject, date, horizon, conclusion and sources. Only the final adjudication compares it, after the independent stages, separating new facts, corrected facts and changed assumptions or explaining why the reports are not comparable. The workflow never fetches earlier runs or keeps implicit memory.
+- 自带资料注明来源、期间与单位，不包含凭据；这些材料未经独立核实。延长判断期限不会扩大采集窗口。字段与限制见[研究包](../demo/us_equity_research.yaml)。
+- 社交、内部人和预测证据须显式选择。预测还需提供具体事件或合约、假设和选择理由。缺少可选来源时保留缺口。
+- 持仓和分析师预期快照须分别启用，只交给公司分析师作定性参考，可能晚于截止日，不纳入数值论断、阈值和证据校验。
+- `previousReport` 需手工粘贴，保留标的、日期、期限、判断与来源。仅最终裁决进行定性对比，区分新事实、更正与假设变化；不可比时说明原因。流程不自动读取历史报告。
 
-The report keeps SEC facts with their actual periods and filing versions, keeps cumulative and quarterly cash flows apart, treats news summaries as summaries rather than full policy text, and labels valuations based on reported shares as unverified estimates. The workflow does not trade, manage holdings, backtest or assign calibrated win probabilities; other source limits are listed under [research source boundaries](../plugins/README.md#research-source-boundaries).
+分清 SEC 期间与申报版本、累计和季度现金流、新闻摘要与政策原文。按申报股数推算的估值未经核实。工作流不交易、不管理持仓、不回测，也不给出校准胜率。见[来源边界](plugins.md#来源边界)。
 
-### Explicit monitoring
+### 证据变化监测
 
-`monitor` (美股证据变化监测) takes a `monitorKey` and a closed `scope`: symbol and CIK, research question and horizon, rule version, selected sources with freshness limits, optional events and explicit numerical change `rules`. It has no date input and reads no earlier report. Each fire freezes a new cutoff with `monitor_begin` and compares the sources selected in `scope.sources` with the last valid baseline of the same scope; other collected material never decides freshness or change.
+指定 `monitorKey` 和 `scope`。每次触发重新冻结截止时刻，只用所选来源与同范围最近的有效基线比较；不使用 `previousReport`。
 
-Only an initial baseline or a material change runs the deep research, through the same bounded discussion and canonical report path as `research`, and the report is bound to that exact observation. Unchanged evidence skips it; invalid required evidence neither triggers research nor replaces the baseline. Market and prediction quotes trigger research only through configured `rules`; prediction rule, status and expiry changes are reported apart from price changes, and probabilities are never compared across incompatible rules. Changing the scope or rules (with a new `ruleVersion`) starts a new baseline, while retrieval times, ordering and duplicate collection never trigger research. The window is fixed at seven days of market/news history and the latest four financial records because the public monitoring scope has no window field. `includeHolders` and `includeEstimates` sit beside `monitorKey` and `scope` rather than inside the frozen scope, and are read only when an observation actually triggers the deep research: the same current snapshots the company analyst receives in `research`, with no history, so they never compare, trigger or replace a baseline. Storage and baseline rules are in the [data model](data-model.md#插件业务数据).
+必需证据无效时不更新基线也不触发研究；未变化时跳过。报价变化只按显式规则触发，预测的规则、状态、到期变化另列，不跨不兼容规则比较概率。更换范围或规则时更新 `ruleVersion` 并建立新基线；取数时间、顺序或重复采集不触发研究。采集窗口固定为七天行情和新闻、最近四个可用财务期间。可选持仓与预期快照只在触发深研究时补取，不参与比较。报告只绑定本次观察，见[基线与存储](data-model.md#插件业务数据)。
 
-## Research notes
+## 整理笔记
 
-`research` (整理笔记) searches the collection for at most 20 matching notes; `includeDerived` defaults to false so earlier summaries are not recycled as new evidence. The editor receives the title, the query, the current text and the retrieved notes, and writes four sections: current conclusions, changes and reasons, questions requiring verification, and sources and coverage. It stays on the title's topic even when the text is empty and reports an explicit gap when nothing relevant is found. An explicit later correction of an earlier estimate is recorded as a revision with evidence; incompatible claims without a supported correction remain unresolved. Notes has no event-date field, so the note uses only dates or chronology stated in the text, never ID or search order.
+一次最多使用 20 条字面匹配，默认排除已整理的派生笔记。正文留空时仍按标题整理，不以命中代替相关性。只有带依据的明确更正才算修订，其他冲突保持未决；只用原文中的日期，不按笔记 ID 或检索顺序断定先后。关闭整理仍保存有检索来源的派生笔记；仅归档请选“保存原文”。
 
-## Optional read caching
+## 跨运行缓存
 
-All packages leave `toolCache` empty, so new runs, reruns and scheduled runs request fresh results; a restored run reuses its own confirmed results regardless. To opt a read tool into cross-run caching, add a policy under its Agent, for example on the Notes `find_notes` Agent:
+示例默认不复用其他 Run 的工具结果，恢复同一 Run 时仍复用已确认结果。需要复用只读笔记检索时，在 `find_notes` Agent 下设置：
 
 ```yaml
 toolCache:
@@ -67,4 +67,4 @@ toolCache:
     key: release_input_resources
 ```
 
-The [cache policy contract](../backend/app/domain/tool_contracts.py) permits a TTL from 1 to 86400 seconds, resource scope and a key derived from the frozen release, input and resource bindings. The tool must also be listed in the Agent's `tools`, and write tools cannot be cached. Choose a TTL the data's freshness allows; the example may reuse a collection search up to 60 seconds old.
+[策略](../backend/app/domain/tool_contracts.py)只适用于已授权的只读工具；以上示例可能返回 60 秒内的旧检索结果。

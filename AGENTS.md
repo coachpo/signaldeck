@@ -13,7 +13,7 @@
 - 遇到阻碍时不用破坏性手段绕过：不跳过安全检查（如 `--no-verify`），不丢弃可能是他人进行中工作的陌生文件，把范围宽泛的路径和未展开的通配符视为不安全的操作目标。
 - 工作区里不是本任务造成的改动，按他人（包括其他 Agent）进行中的工作对待：不回退、不重排格式、不纳入提交。
 
-SignalDeck 的 commit、push 和现有实例的数据删除、重置或迁移需要当前任务的明确授权；测试自建的一次性环境可按下列环境条款清理，不适用于共享实例。批准巡检或验收不授权部署、备份或清理。
+SignalDeck 的 commit、push 需要当前任务明确授权。现有实例可能承载非本任务的数据，删除、重置或迁移其数据也须明确授权；测试自建的一次性环境按下列环境条款清理，不适用于共享实例。批准巡检或验收不授权部署、备份或清理。
 
 ## 工作范围
 
@@ -34,7 +34,8 @@ SignalDeck 的 commit、push 和现有实例的数据删除、重置或迁移需
 ### 实例和环境标识
 
 - `signaldeck-target-local` 和既有 `:local` 镜像属于用户运行栈。另一个检出或 worktree 启动前设独立的 `COMPOSE_PROJECT_NAME`、`SIGNALDECK_DATA_DIR`、`APP_PORT`、`TEMPORAL_UI_PORT` 和 `SIGNALDECK_LOCAL_IMAGE_PREFIX`；沿用同一组值管理这一实例。
-- [服务器配置模板](docker/compose.production.yml)使用 `SIGNALDECK_IMAGE` 与 `SIGNALDECK_PLUGIN_IMAGE`，私有配置由 `docker/create_env.py` 生成 `production.env`。数据库标识以 [初始化脚本](docker/init-target-databases.sh)为准：`signaldeck_core`、`signaldeck_finance`、`signaldeck_notes`、`signaldeck_temporal`、`signaldeck_temporal_visibility`。仓库无自动部署分支：`main` 跑 CI，`v*` 发布镜像。没有仓库证据确认有公网或正式生产实例；遇到真实流量、数据、明确的生产配置或用户说明时按[部署边界](docs/operations.md#部署边界)重新核实。
+- “尚无生产部署”只是工作假设；实际部署和远程非生产目标均未核实。脚本默认主机不是实例证明。出现真实流量、客户数据、生产配置或用户说明时按[部署边界](docs/operations.md#部署边界)重新核实。`main` 跑 CI，`v*` 触发镜像发布，不是部署。
+- [服务器配置](docker/compose.production.yml)使用独立的 `SIGNALDECK_IMAGE` 与 `SIGNALDECK_PLUGIN_IMAGE`，私有配置可由 [create_env.py](docker/create_env.py) 生成 `production.env`。核对[业务库](docker/init-target-databases.sh) `signaldeck_core`、`signaldeck_finance`、`signaldeck_notes` 和 [Temporal 库](docker/init-temporal-databases.sh) `signaldeck_temporal`、`signaldeck_temporal_visibility`；同名不证明实例身份。
 - app、Core 与网关公开的插件 API 不要求口令，只能留在可信网络。不得把仓库根 Compose 用作服务器部署入口。
 
 ## 凭据处理
@@ -51,7 +52,7 @@ SignalDeck 的 commit、push 和现有实例的数据删除、重置或迁移需
 - 设计、实现、运营背景、兼容与迁移、验证、文档、界面文案、提交和 PR 的约定写在项目根目录的 `CONTRIBUTING.md`。该文件存在时，做相应工作前先读对应小节。
 
 <!-- write-project-docs:document-navigation:start -->
-从[文档索引](docs/README.md)找唯一权威正文。动手前读适用路径覆盖本次改动的“读取时机／适用路径”文档；标为“按主题”的按触发条件判断。用档位默认值前读[当前开发策略](CONTRIBUTING.md#当前开发策略)及其[边界](CONTRIBUTING.md#不可越过的边界)。
+从[架构与专题入口](ARCHITECTURE.md)找唯一权威正文。动手前读适用路径覆盖本次改动的“读取时机／适用路径”文档；标为“按主题”的按触发条件判断。用档位默认值前读[当前开发策略](CONTRIBUTING.md#当前开发策略)及其[边界](CONTRIBUTING.md#不可越过的边界)。
 <!-- write-project-docs:document-navigation:end -->
 
 ## 局部规则
@@ -74,7 +75,7 @@ SignalDeck 的 commit、push 和现有实例的数据删除、重置或迁移需
 
 ## SignalDeck 红线
 
-- Workflow 是包数据。Core 不导入插件业务代码，平台代码、测试和构建不依赖 `demo/`。包 schema 保持闭合；不以任意字典或静默接受不支持关键字绕过校验。
+- 工作流只作为包数据。Core 不导入插件业务代码，平台代码、测试和构建不依赖 `demo/`。不得放宽[已发布的闭合合同](CONTRIBUTING.md#工作流契约)或静默接受不支持的关键字。
 - Run 的包、授权和制品在启动后不可改写；新镜像上线前必须通过 Core 只读 schema 检查。现有表不能靠 `create_all` 增列或迁移。保留 [数据演进和恢复边界](docs/data-model.md)。
-- 先构建再刷新插件目录；修改任一插件目录（含 README）、共享 runtime 或其共享前端闭包会改变相应制品身份。本地刷新只作用于本任务隔离实例；部署实例保持旧发布直至单独获准升级。
-- 保留 `backend/README.md` 的路径；Dockerfile 与 backend 打包清单读取该文件。不要绕过发布 CI 或清理无标签的镜像 manifest，[发布规则](CONTRIBUTING.md#发布)说明原因。
+- 修改插件打包文件（含 README）、共享 runtime 或其前端闭包会改变相应制品身份。[先构建再刷新](README.md#快速开始)，本地只操作本任务的隔离实例；部署实例保持旧发布直至单独获准升级。
+- 不绕过发布 CI，不清理无标签的镜像 manifest，见[发布与回滚约束](CONTRIBUTING.md#发布)。

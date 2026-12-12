@@ -2,8 +2,8 @@
 """Shared local and remote helpers for SignalDeck operations on a Compose host.
 
 Local code runs on python3 >= 3.9. Remote programs are sent over SSH to the host's
-python3 (>= 3.10) and print one JSON object; they never print environment values,
-configuration contents or database URLs.
+python3 (>= 3.10) and must return one JSON object. Report only version, profile and plugin
+selections from the environment, never credentials, raw configuration or database URLs.
 """
 
 from __future__ import annotations
@@ -441,7 +441,7 @@ def wait_app_ready(topology, expected_version=None, deadline_seconds=600, interv
 
 
 def env_pins(topology):
-    """Only version, profile and plugin selections; every other line stays unread."""
+    """Return only version, profile and plugin selections from the environment file."""
     pins = {}
     if topology["env_file"] is None:
         return pins

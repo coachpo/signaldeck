@@ -1,8 +1,6 @@
 # Backend App Guide
 
-Keep adapter transactions and transport SDKs behind [Core boundaries](../ARCHITECTURE.md); ORM rows and Sessions do not cross a port. Use the existing error and credential projection for all responses.
+Keep adapter transactions and transport SDKs behind [Core boundaries](../ARCHITECTURE.md); do not pass ORM rows or Sessions across ports. Use the existing error and credential projection for all responses. Follow the [package route order](../CONTRIBUTING.md#api).
 
-- `core/encryption.py` rejects a non-empty payload without the `__encrypted__` envelope (plaintext), an unsupported envelope `version`, and a wrong key or invalid token; keep those failures. `infrastructure/secret_storage.py` `EncryptedJSONB` stores the envelopes, and credential values resolve only in I/O adapters from the revision frozen in the binding.
-- In `api/platform_packages.py`, literal routes such as `/import` and `/validate-manifest` stay before `/{package_key}`.
-- Schedule previews and mutations depend on `get_schedule_service` ([engine availability](../README.md#计划接口)).
-- `infrastructure/temporal_agent.py` passes the tool gateway as `DynamicToolset(ToolsetFactory(invoke), id="gateway")` when constructing the `Agent`. With the pinned Pydantic AI 2.40.0, a plain custom `AbstractToolset` is not temporalized and an `@agent.toolset` registration binds too late for durable activities, so keep the wrapper and its stable `id`.
+- Reject non-empty plaintext, unsupported envelope versions and invalid keys or tokens in `core/encryption.py`. Resolve credentials only in I/O adapters using the frozen revision.
+- Construct the Temporal Agent with `DynamicToolset` and a stable `id` in `infrastructure/temporal_agent.py`; a plain custom `AbstractToolset` or late `@agent.toolset` registration misses durable binding.

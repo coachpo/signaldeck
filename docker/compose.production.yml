@@ -1,5 +1,4 @@
-# Official single-image deployment: every application and plugin role runs the
-# same published image. See docs/operations.md.
+# See docs/operations.md for the deployment order and plugin version policy.
 x-core-environment: &core-environment
   SIGNALDECK_RUNTIME_MODE: production
   SIGNALDECK_PLUGIN_MOUNTS_FILE: /etc/signaldeck/plugins/plugin-mounts.json

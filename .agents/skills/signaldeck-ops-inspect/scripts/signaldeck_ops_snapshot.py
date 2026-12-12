@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Collect a read-only, secret-safe snapshot of the SignalDeck repository and deployment."""
+"""Inspect the local repository and a remote Compose deployment.
+
+Volume checks start temporary containers over SSH. GitHub requests use GITHUB_TOKEN if set.
+"""
 
 from __future__ import annotations
 

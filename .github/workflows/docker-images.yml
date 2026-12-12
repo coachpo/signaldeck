@@ -1,8 +1,5 @@
 name: Docker Images
 
-# The single application image is published only from release tags created by
-# release.sh, after CI is green on the tagged commit. Manual runs publish
-# manual-<sha> tags only.
 on:
   push:
     tags: ['v*']
