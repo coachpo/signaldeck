@@ -27,28 +27,19 @@ uv run uvicorn notes_plugin.main:create_app --factory --host 127.0.0.1 --port 80
 ### 外部数据配置
 
 - Finance 和 Oracle 的 SEC 数据源用 `EDGAR_CONTACT_EMAIL` 声明[访问身份](https://www.sec.gov/search-filings/edgar-search-assistance/accessing-edgar-data)，Oracle 的 FRED 数据源用 `FRED_API_KEY`。缺少配置会产生来源缺口，不得以模拟结果填补。凭据只在[插件 I/O 边界](writing-extensions.md#资源凭据与业务数据)使用。
-- 只有[本地栈](../docker-compose.yml)传入 `DIGITAL_ORACLE_PROVIDER_TIMEOUT`。它不统一控制所有来源：Treasury 的选定序列分页共用预算，文档下载、指定预测事件和研究宏观序列另有上限。
+- 只有[本地栈](../docker-compose.yml)传入 `DIGITAL_ORACLE_PROVIDER_TIMEOUT`。它不统一控制所有来源：文档下载、指定预测事件和研究宏观序列另有上限。
 - 超出 Compose 透传范围的选项见 [Finance 配置](../plugins/finance/finance_plugin/config.py)和 [Oracle 配置](../plugins/digital_oracle/oracle_plugin/settings.py)。Finance 的确定性行情后端只用于测试；选择 Alpha Vantage 新闻时还须提供 `ALPHA_VANTAGE_API_KEY`。
 
 Finance 和 Oracle 的非秘密 provider 配置也参与制品身份计算，改超时等选项后按[发布变更](writing-extensions.md#独立接入与升级)处理。
 
 ## 来源边界
 
-- Reddit 公开搜索只提供有限样本，不能从当前票数或评论数反推历史。按日期限制时排除无法确定发布时间或无法确定修订满足截止条件的条目。Yahoo 新闻剔除无有效发布时间的文章并报告数量。
-
-- Finance 用日线的常规开盘时刻和周、月线的交易所本地零点标记行情，不能把标签当成收盘时刻。锁定的 [yfinance](../plugins/finance/uv.lock) 会在进程中缓存历史结束窗口和相同搜索，改 OHLCV 与新闻查询时须保留重新取数的能力。持有人、内部人交易及分析师预期不可回溯，见[快照限制](writing-extensions.md#finance-持仓分析师预期与内部人交易合同)。
-
-- Finance 的财务事实取自 [SEC companyfacts](https://www.sec.gov/search-filings/edgar-application-programming-interfaces)。标准公司级概念不覆盖所有分部或定制披露；不同资本开支口径不能替换，短债缺失不按零计。Oracle 的 Form 4 摘要只处理非衍生交易；未检出记录不表示没有其他交易。
-
-- Oracle 的 Treasury 月均利率按证券类别和描述区分，不是到期收益率曲线。按记录日期筛选不能证明当时已发布或未修订；在有限分页中未找到指定序列不代表没有数据。
-
-- FRED 的观测日期与[当时可知的修订版本](https://fred.stlouisfed.org/docs/api/fred/realtime_period.html)不同，均不是发布时间。按原序列解释单位、频率、季调和年化；多序列查询分摊返回限额。
-
-- Kalshi 按[定点报价](https://docs.kalshi.com/getting_started/orderbook_responses)解释合约数和价格；NO 买价折算为 YES 卖价后再取深度，空边不从另一个快照补齐。
-
-- [原文与预测事件](writing-extensions.md#financeoracle-研究合同)的资料受格式、大小、时间和节选覆盖限制。用户指定 URL 不能证明发布者权威；自由搜索不能代替明确的合约与规则记录。缺少报价时间或规则时不能作历史比较。Oracle 的 Yahoo 期权链即使请求 `includeGreeks`，锁定的客户端也只提供隐含波动率。
-
-- `research_macro_evidence` 只取 FRED；按截止时刻之前最后一个完整纽约日选取可用版本。多序列[共用请求预算](../plugins/digital_oracle/oracle_plugin/research_macro.py)，先返回的序列可能耗尽预算。
+- [FRED：观测期与修订版本](plugins/fred.md)
+- [Kalshi 与预测事件：报价和历史比较](plugins/prediction-events.md)
+- [Reddit：历史样本与修订](plugins/reddit.md)
+- [SEC 申报与原文覆盖](plugins/sec.md)
+- [Treasury：月均利率与检索边界](plugins/treasury.md)
+- [Yahoo：行情、新闻、快照和期权链](plugins/yahoo.md)
 
 ## 资源范围
 
