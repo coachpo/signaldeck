@@ -10,7 +10,7 @@ from app.domain.compiler import compile_package
 from app.domain.definitions import ModelStrategy
 from app.domain.execution import ApplicationError
 from app.domain.launch_bindings import binding_value, spec_bindings
-from app.domain.schema_contract import validate_value
+from app.domain.schema_contract import json_equal, validate_value
 from app.domain.tool_contracts import canonical_digest
 from app.schemas.task_experience import PreparationRead, PreparationRequirement
 
@@ -171,6 +171,6 @@ def prepare_task(
         response.changed_bindings = [
             key
             for key in ("models", "resources", "plugins", "effectiveAgentBudgets")
-            if previous[key] != value[key]
+            if not json_equal(previous[key], value[key])
         ]
     return response

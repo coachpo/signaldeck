@@ -11,12 +11,18 @@ function templateFields(text) {
   return [...new Set(names)].map((name, index) => declared.get(name) || {name, label: `填写项 ${index + 1}`, required: true});
 }
 function mapProse(text, transform) {
-  let fence = null;
+  let fence = null, offset = 0;
   return text.match(/[^\n]*(?:\n|$)/g).map(line => {
+    let position = offset;
+    offset += line.length;
     const marker = line.match(/^\s*(`{3,}|~{3,})/);
     if (marker) { fence = fence ? null : marker[1][0]; return line; }
     if (fence) return line;
-    return line.split(/(`+[^`]*`+)/g).map((part, index) => index % 2 ? part : transform(part)).join('');
+    return line.split(/(`+[^`]*`+)/g).map((part, index) => {
+      const start = position;
+      position += part.length;
+      return index % 2 ? part : transform(part, start);
+    }).join('');
   }).join('');
 }
 class FormatDocument {
@@ -26,17 +32,45 @@ class FormatDocument {
     mapProse(raw, text => { this.declarations.push(...[...text.matchAll(declarationPattern)].map(match => match[0])); return text; });
     this.fields = templateFields(raw);
     this.tokens = new Map();
+    this.awaitingLabels = new Map();
     this.visible = mapProse(raw, text => text.replace(new RegExp(declarationPattern.source + '(?:\\r?\\n)?', 'g'), '').replace(/\{\{(.+?)\}\}/g, (expression, path) => {
       const field = this.fields.find(item => path.trim() === 'inputs.' + item.name);
-      return this.token(expression, field ? field.label : referenceLabel(path.trim(), this.fields));
+      let missing;
+      const label = field ? field.label : referenceLabel(path.trim(), this.fields, name => { missing = name; });
+      const token = this.token(expression, label);
+      if (missing) this.awaitingLabels.set(token, missing);
+      return token;
     }));
   }
-  token(expression, label) {
+  token(expression, label, typed = '') {
     for (const [token, value] of this.tokens) if (value === expression) return token;
     let token = `⟦${label}⟧`, index = 2;
-    while (this.tokens.has(token) || this.original.includes(token)) token = `⟦${label} ${index++}⟧`;
+    while (this.tokens.has(token) || this.original.includes(token) || typed.includes(token)) token = `⟦${label} ${index++}⟧`;
     this.tokens.set(token, expression);
     return token;
+  }
+  resolveReportLabels(value, start, end) {
+    // Relabel only existing prose tokens. Reparsing a draft would also interpret
+    // text the user entered while waiting and lose its current selection.
+    for (const [token, name] of this.awaitingLabels) {
+      if (!reportLabels.has(name)) continue;
+      const expression = this.tokens.get(token);
+      this.tokens.delete(token);
+      this.awaitingLabels.delete(token);
+      const label = referenceLabel(expression.slice(2, -2).trim(), this.fields);
+      const next = this.token(expression, label, value);
+      const from = start, to = end;
+      value = mapProse(value, (part, offset) => part.replaceAll(token, (_, at) => {
+        const shift = point => point >= offset + at + token.length
+          ? next.length - token.length
+          : Math.min(0, offset + at + next.length - point);
+        start += shift(from);
+        end += shift(to);
+        return next;
+      }));
+      this.visible = mapProse(this.visible, part => part.replaceAll(token, () => next));
+    }
+    return { value, start, end };
   }
   serialize(visible) {
     if (visible === this.visible) return this.original;
@@ -44,26 +78,37 @@ class FormatDocument {
     for (const [token, expression] of this.tokens) raw = mapProse(raw, text => text.split(token).join(expression));
     return this.declarations.join('\n') + (this.declarations.length ? '\n' : '') + raw;
   }
-  addField(label, required) {
+  addField(label, required, savedFields = []) {
+    // Both versions can be tried before the draft is saved. An omitted saved
+    // field still owns its trial input in the ordinary view.
+    const taken = new Set([...this.fields, ...savedFields].map(field => field.name));
     let index = 1;
-    while (this.fields.some(field => field.name === `field_${index}`)) index++;
+    while (taken.has(`field_${index}`)) index++;
     const field = {name: `field_${index}`, label, required};
     this.fields.push(field);
     this.declarations.push(`<!-- input: ${field.name} | ${label} | ${required ? 'required' : 'optional'} -->`);
     return this.token(`{{inputs.${field.name}}}`, label);
   }
 }
-function referenceLabel(path, fields = []) {
+const latestReference = /^reports\.latest(?:\(.*\))?(?:\.[A-Za-z_][A-Za-z0-9_]*)?$/;
+function exactReportName(name) {
+  // The compiler splits on the first dot and resolves dynamic selectors
+  // before names. A closing brace can also finish a summary reference early.
+  return !!name && name === name.trim() && !/[.\r\n\u2028\u2029`]/.test(name) &&
+    !name.includes('}}') && !name.endsWith('}') && !latestReference.test('reports.' + name);
+}
+function referenceLabel(path, fields = [], onMissing) {
   if (path === 'inputs') return '本次填写的信息';
   if (path === 'reports') return '全部报告列表';
   const value = path.endsWith('.name') ? '名称' : path.endsWith('.created_at') ? '日期' : path.endsWith('.content') ? '正文' : '摘要';
   const argument = path.match(/\((.*?)\)/)?.[1];
   const filter = argument?.startsWith('inputs.') ? fields.find(field => 'inputs.' + field.name === argument)?.label : argument?.replace(/^"|"$/g, '');
-  if (path.startsWith('reports.latest')) return `最新报告${value}${filter ? '（证券：' + filter + '）' : ''}`;
-  if (path.startsWith('reports.by_tag(')) return `最新报告${value}（标签：${filter || '本次选择'}）`;
+  if (latestReference.test(path)) return `最新报告${value}${filter ? '（证券：' + filter + '）' : ''}`;
+  if (/^reports\.by_tag\(.*\)\.latest(?:\.[A-Za-z_][A-Za-z0-9_]*)?$/.test(path)) return `最新报告${value}（标签：${filter || '本次选择'}）`;
   if (path.startsWith('reports[')) return `第 ${Number(path.match(/\[(\d+)\]/)?.[1] || 0) + 1} 份报告${value}`;
   if (path.startsWith('reports.')) {
     const name = path.slice(8).split('.')[0];
+    if (!reportLabels.has(name)) onMissing?.(name);
     return `${reportLabels.has(name) ? '《' + reportLabels.get(name) + '》' : '指定报告'}${value}`;
   }
   return '待检查的引用';

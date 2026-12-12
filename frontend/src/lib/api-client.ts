@@ -267,7 +267,7 @@ async function fetchWithBaseUrl(
   const url = buildUrlForBaseUrl(baseUrl, path, options.query);
   let body: BodyInit | undefined;
 
-  if (options.body instanceof FormData) {
+  if (options.body instanceof FormData || options.body instanceof Blob) {
     body = options.body;
   } else if (options.body !== undefined && options.body !== null) {
     if (!headers.has("Content-Type")) {

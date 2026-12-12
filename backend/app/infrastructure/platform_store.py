@@ -9,6 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.domain.execution import ApplicationError
+from app.domain.schema_contract import json_equal
 from app.infrastructure.artifact_store import ArtifactStore
 from app.infrastructure.model_observations import latest_model_observation
 from app.infrastructure.platform_models import (
@@ -21,6 +22,18 @@ from app.infrastructure.platform_models import (
 )
 from app.infrastructure.platform_run_store import PlatformRunStore
 from app.infrastructure.platform_transactions import lock_identity
+
+
+def package_revision(
+    session: Session, package_key: str, revision_hash: str | None = None
+) -> PackageRevisionRow | None:
+    """Resolve a saved definition without borrowing a second connection under a lock."""
+    if revision_hash is None:
+        pointer = session.get(PackagePointerRow, package_key)
+        if pointer is None:
+            return None
+        revision_hash = pointer.package_hash
+    return session.get(PackageRevisionRow, (package_key, revision_hash))
 
 
 class PlatformStore(PlatformRunStore):
@@ -76,7 +89,7 @@ class PlatformStore(PlatformRunStore):
             if revision is not None:
                 # Stored source and plans derive from the definition; a revision saved by an
                 # earlier release may render them differently, which is not a conflict.
-                if revision.definition != definition:
+                if not json_equal(revision.definition, definition):
                     raise ApplicationError(
                         "revision_conflict", "Immutable revision differs", status=409
                     )
@@ -101,12 +114,7 @@ class PlatformStore(PlatformRunStore):
         self, package_key: str, revision_hash: str | None = None
     ) -> dict[str, Any] | None:
         with self.session_factory() as session:
-            if revision_hash is None:
-                pointer = session.get(PackagePointerRow, package_key)
-                if pointer is None:
-                    return None
-                revision_hash = pointer.package_hash
-            row = session.get(PackageRevisionRow, (package_key, revision_hash))
+            row = package_revision(session, package_key, revision_hash)
             return None if row is None else self._package_value(row)
 
     @staticmethod
@@ -158,39 +166,40 @@ class PlatformStore(PlatformRunStore):
                 if credentials is not None:
                     row.credentials, row.has_credentials = deepcopy(credentials), bool(credentials)
                     row.credential_revision = str(uuid4())
-        result = self.get_resource(resource_id)
-        assert result is not None
-        return result
+            session.flush()
+            result = self._get_resource(session, resource_id)
+            assert result is not None
+            return result
 
     def get_resource(self, resource_id: str) -> dict[str, Any] | None:
         with self.session_factory() as session:
-            row = session.execute(
-                select(
-                    ResourceRow.id,
-                    ResourceRow.kind,
-                    ResourceRow.config,
-                    ResourceRow.has_credentials,
-                    ResourceRow.credential_revision,
-                ).where(ResourceRow.id == resource_id)
-            ).first()
-            return (
-                None
-                if row is None
-                else {
-                    "id": row.id,
-                    "kind": row.kind,
-                    "config": deepcopy(row.config),
-                    "hasCredentials": row.has_credentials,
-                    "credentialRevision": row.credential_revision,
-                    "modelObservation": (
-                        latest_model_observation(
-                            session, row.id, row.config, row.credential_revision
-                        )
-                        if row.kind == "model"
-                        else None
-                    ),
-                }
-            )
+            return self._get_resource(session, resource_id)
+
+    @staticmethod
+    def _get_resource(session: Session, resource_id: str) -> dict[str, Any] | None:
+        row = session.execute(
+            select(
+                ResourceRow.id,
+                ResourceRow.kind,
+                ResourceRow.config,
+                ResourceRow.has_credentials,
+                ResourceRow.credential_revision,
+            ).where(ResourceRow.id == resource_id)
+        ).first()
+        if row is None:
+            return None
+        return {
+            "id": row.id,
+            "kind": row.kind,
+            "config": deepcopy(row.config),
+            "hasCredentials": row.has_credentials,
+            "credentialRevision": row.credential_revision,
+            "modelObservation": (
+                latest_model_observation(session, row.id, row.config, row.credential_revision)
+                if row.kind == "model"
+                else None
+            ),
+        }
 
     def list_resources(self, kind: str | None = None) -> list[dict[str, Any]]:
         with self.session_factory() as session:
@@ -251,7 +260,7 @@ class PlatformStore(PlatformRunStore):
         with self.session_factory() as session, session.begin():
             lock_identity(session, "plugin:" + plugin_id)
             row = session.get(PluginReleaseRow, (plugin_id, digest))
-            if row is not None and row.descriptor != release:
+            if row is not None and not json_equal(row.descriptor, release):
                 raise ApplicationError(
                     "release_conflict", "Immutable plugin release differs", status=409
                 )

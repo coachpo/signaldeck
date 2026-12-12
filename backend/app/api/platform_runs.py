@@ -150,9 +150,8 @@ def get_result(run_id: str, store: Store) -> ResultRead:
 @router.get("/{run_id}/reuse", response_model=ReuseRead)
 def reuse_input(run_id: str, store: Store) -> ReuseRead:
     original = get_run(run_id, store)
-    workflow = PackageDefinition.model_validate(original.spec.definition).workflows[
-        original.workflow_key
-    ]
+    package = PackageDefinition.from_snapshot(original.spec.definition)
+    workflow = package.workflows[original.workflow_key]
     return ReuseRead(
         source_run_id=run_id,
         package_key=original.package_key,
@@ -161,7 +160,7 @@ def reuse_input(run_id: str, store: Store) -> ReuseRead:
         parameters=original.spec.parameters,
         input_schema=workflow.input_schema,
         workflow=workflow,
-        agents=PackageDefinition.model_validate(original.spec.definition).agents,
+        agents=package.agents,
         execution_options=effective_execution_options(original.spec),
     )
 

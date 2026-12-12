@@ -395,6 +395,17 @@ describe("versioned schema annotations", () => {
     expect(parsed.issues.map((issue) => issue.field)).toEqual(["jsonSchema.default", "jsonSchema.examples[1]"]);
     expect(parseSchemaJsonObject({ type: "string", minLength: -1 }).issues).not.toEqual([]);
   });
+  it("round-trips decimal steps and rejects near-multiple annotations at the exact location", () => {
+    const schema = {
+      "x-signaldeck-schema": "signaldeck.schema/2", type: "number",
+      multipleOf: 0.1, default: 0.3, examples: [0.7, -0.3],
+    };
+    const parsed = parseSchemaJsonObject(schema);
+    expect(parsed.issues).toEqual([]);
+    expect(schemaBuilderToJsonSchema(parsed.builder!)).toEqual(schema);
+    const invalid = parseSchemaJsonObject({ ...schema, default: 0.30000000000000004, examples: [0.7, 1e-12] });
+    expect(invalid.issues.map((issue) => issue.field)).toEqual(["jsonSchema.default", "jsonSchema.examples[1]"]);
+  });
   it("keeps explicit null as an error for a non-nullable scalar rather than silently omitting it", () => {
     expect(parseSchemaJsonObject({ "x-signaldeck-schema": "signaldeck.schema/2", type: "string", default: null }).issues).toContainEqual(expect.objectContaining({ field: "jsonSchema.default" }));
   });

@@ -13,6 +13,24 @@ assert.match(vm.runInContext('new FormatDocument(original).visible', context), /
 const field = vm.runInContext('(() => { const doc = new FormatDocument("# 摘要\\n"); return doc.serialize(doc.visible + doc.addField("本周进展", true)); })()', context);
 assert.match(field, /<!-- input: field_1 \| 本周进展 \| required -->/);
 assert.match(field, /\{\{inputs.field_1\}\}/);
+const FormatDocument = vm.runInContext('FormatDocument', context);
+const reportLabels = vm.runInContext('reportLabels', context);
+reportLabels.set('latest notes', 'latest notes');
+const fixedAndDynamic = '{{reports.latest notes.content}} + {{reports.latest.content}}';
+const refs = new FormatDocument(fixedAndDynamic);
+assert.equal(refs.visible, '⟦《latest notes》正文⟧ + ⟦最新报告正文⟧');
+assert.equal(refs.serialize(refs.visible + '!'), fixedAndDynamic + '!');
+const stored = '<!-- input: note | 提醒 | optional -->\n{{ reports.first.content }} + {{reports.second.name}}\n';
+const draft = new FormatDocument(stored);
+const unchanged = new FormatDocument(stored);
+const typed = draft.visible + '⟦《甲》正文⟧ `' + draft.visible.trim() + '`';
+reportLabels.set('first', '甲');
+reportLabels.set('second', '乙');
+const revised = draft.resolveReportLabels(typed, 0, typed.length);
+const initial = unchanged.resolveReportLabels(unchanged.visible, 0, 0);
+assert.equal(unchanged.serialize(initial.value), stored);
+assert.match(revised.value, /^⟦《甲》正文 2⟧ \+ ⟦《乙》名称⟧/);
+assert.equal(draft.serialize(revised.value), stored + '⟦《甲》正文⟧ `⟦指定报告正文⟧ + ⟦指定报告名称⟧`');
 const unconfirmed = '暂时未能确认操作结果。草稿已保留，请先查看列表确认是否已保存，再决定是否重试。';
 for (const [status, code, operation, message] of [
   [503, 'private failure', 'save', unconfirmed],

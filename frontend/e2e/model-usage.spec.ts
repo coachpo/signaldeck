@@ -6,6 +6,78 @@ import { captureResponsiveEvidence } from "./responsive-evidence";
 
 test.use({ timezoneId: "Europe/Helsinki" });
 
+test("a lost draft release receipt retries the unlock without starting an unreviewed run", async ({ page, request }) => {
+  const { key, model } = await seed(request);
+  const endpoint = `${apiBase}/workflow-packages/${key}`;
+  const catalog = await request.get(`${apiBase}/resources`);
+  expect(catalog.ok()).toBe(true);
+  const resource = (await catalog.json()).items.find((item: { resourceId: string }) => item.resourceId === model);
+  const launches: string[] = [];
+  page.on("request", (req) => {
+    if (req.method() === "POST" && req.url() === `${endpoint}/launches`)
+      launches.push(req.postDataJSON().launchId);
+  });
+  const releases: { status: number; revision: number; pending: boolean }[] = [];
+  await page.route("**/task-drafts/*", async (route) => {
+    const req = route.request();
+    if (req.method() !== "PUT" || req.postDataJSON().pending) return route.continue();
+    const receipt = await route.fetch();
+    const { revision, pending } = await receipt.json();
+    releases.push({ status: receipt.status(), revision, pending });
+    // Drop only the response, after Core has committed the release.
+    if (releases.length === 1) return route.abort("connectionfailed");
+    return route.fulfill({ response: receipt });
+  });
+
+  await page.goto(`/tasks/new?packageKey=${key}&workflowKey=main`);
+  const input = page.getByLabel("summary", { exact: true });
+  await input.fill("Keep the reviewed budget");
+  await page.getByText(/^用量与时间限制 ·/).click();
+  await page.getByRole("combobox", { name: "单次输出方式", exact: true }).click();
+  await page.getByRole("option", { name: "指定额度", exact: true }).click();
+  await page.getByLabel("单次输出数值", { exact: true }).fill("128");
+  const start = page.getByRole("button", { name: "开始任务", exact: true });
+  await expect(page.getByRole("region", { name: "本次有效设置" })).toContainText("最长等待：30 秒");
+  await expect(start).toBeEnabled();
+  const updated = await request.post(`${apiBase}/resources`, {
+    data: { resourceId: model, kind: "model", config: { ...resource.config, timeoutSeconds: 42 } },
+  });
+  expect(updated.ok()).toBe(true);
+  const launch = page.waitForResponse((response) =>
+    response.request().method() === "POST" && response.url() === `${endpoint}/launches`);
+  await start.click();
+  const refused = await launch;
+  expect(refused.status()).toBe(409);
+  expect((await refused.json()).code).toBe("binding_changed");
+  const retry = page.getByRole("button", { name: "使用同一请求重试" });
+  await expect(retry).toBeEnabled();
+  await expect(input).toBeDisabled();
+  const draftId = new URL(page.url()).searchParams.get("draftId");
+  expect(draftId).toBeTruthy();
+  const stored = await request.get(`${apiBase}/task-drafts/${draftId}`);
+  expect(await stored.json()).toMatchObject({ revision: 2, pending: false, bindingToken: null });
+  await retry.click();
+  await expect(input).toBeEnabled();
+  await expect(input).toHaveValue("Keep the reviewed budget");
+  await expect(page.getByRole("region", { name: "本次有效设置" })).toContainText("最长等待：42 秒");
+  expect(releases).toEqual(Array(2).fill({ status: 200, revision: 2, pending: false }));
+  expect(launches).toHaveLength(1);
+  const history = () => request.get(`${apiBase}/runs`, { params: { packageKey: key } }).then((res) => res.json());
+  expect((await history()).total).toBe(0);
+
+  await start.click();
+  await expect(page).toHaveURL(/\/runs\/[^/?]+$/);
+  const runId = new URL(page.url()).pathname.split("/").at(-1);
+  const detail = () => request.get(`${apiBase}/runs/${runId}`).then((res) => res.json());
+  await expect.poll(async () => (await detail()).status, { timeout: 60_000 }).toBe("succeeded");
+  expect((await history()).total).toBe(1);
+  expect((await detail()).spec).toMatchObject({
+    parameters: { summary: "Keep the reviewed budget" },
+    effectiveAgentBudgets: { analyst: { maxOutputTokens: 128 } },
+    modelBindings: { [model]: { timeoutSeconds: 42 } },
+  });
+});
+
 test("optional output budget survives editing and model usage is readable", async ({ page, request }) => {
   test.setTimeout(180_000);
   const { key } = await seed(request);
@@ -106,6 +178,18 @@ test("generic task budgets survive draft restore and freeze independently of the
   expect(detail.spec.executionOptions.agentBudgets.analyst).toEqual({ maxTokens: "unlimited", maxOutputTokens: "provider_default" });
   expect(detail.spec.effectiveAgentBudgets.analyst).toMatchObject({ maxTokens: "unlimited", maxOutputTokens: "provider_default" });
   await expect(page.getByText("本次冻结的用量与时间限制", { exact: true })).toBeVisible();
+  await page.getByRole("link", { name: "查看执行过程" }).click();
+  await page.getByRole("tab", { name: "本次设置" }).click();
+  const limits = page.getByRole("region", { name: "模型使用限制" });
+  await expect(limits.getByText("不设限", { exact: true })).toBeVisible();
+  await expect(limits.getByText("由模型服务决定", { exact: true })).toBeVisible();
+  await page.getByRole("link", { name: "返回结果" }).click();
+  await page.getByRole("link", { name: "设置重复执行", exact: true }).click();
+  await expect(page.getByLabel("summary", { exact: true })).toHaveValue("Independent budget evidence");
+  await page.getByText(/^用量与时间限制 ·/).click();
+  await expect(page.getByRole("combobox", { name: "累计模型用量方式", exact: true })).toHaveText("不设限");
+  await expect(page.getByRole("combobox", { name: "单次输出方式", exact: true })).toHaveText("由模型服务决定");
+  await page.goBack();
   await page.getByRole("link", { name: "修改输入后开始", exact: true }).click();
   await page.getByText(/^用量与时间限制 ·/).click();
   await expect(page.getByRole("combobox", { name: "单次输出方式", exact: true })).toHaveText("由模型服务决定");

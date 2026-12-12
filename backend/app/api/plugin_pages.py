@@ -37,7 +37,7 @@ def plugin_pages(store: Store) -> list[PluginPage]:
         saved = store.get_plugin_release(mount.plugin_id, mount.artifact_digest)
         if saved is None:
             continue
-        release = PluginRelease.model_validate(saved)
+        release = PluginRelease.from_snapshot(saved)
         page_url = f"/apps/{mount.mount_key}/"
         if release.ui is None or not release.page_url:
             continue

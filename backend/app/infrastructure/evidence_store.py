@@ -14,6 +14,7 @@ from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.domain.execution import ApplicationError, ExecutionEvidence
+from app.domain.schema_contract import json_equal
 from app.domain.tool_contracts import ToolOperationRecord, ToolResult
 from app.infrastructure.artifact_store import ArtifactStore
 from app.infrastructure.evidence_payloads import execution_value, persist_value
@@ -349,7 +350,9 @@ class PostgresToolEvidenceStore:
         result: ToolResult,
     ) -> None:
         if operation.status == "succeeded":
-            if operation.result != result:
+            if operation.result is None or not json_equal(
+                operation.result.model_dump(mode="json"), result.model_dump(mode="json")
+            ):
                 raise ApplicationError(
                     "operation_result_conflict", "Successful operation is immutable", status=409
                 )

@@ -19,9 +19,17 @@ MCP 固定为 `2025-11-25`。工具使用 JSON Schema 2020-12 的闭合子集，
 
 `signaldeck.schema/1` 不接受 `default` 或 `examples`。含注解的节点逐个声明 `x-signaldeck-schema: signaldeck.schema/2`，不继承父标记。默认值和各示例都必须满足本节点合同，不能借 `default: null` 放宽类型。服务端不按注解改写输入；见[表单默认值](workflow-contract.md#输入与标题)。
 
+[共享 runtime](../plugins/runtime/plugin_runtime/wire_validation.py) 校验工具入参和结果，Core 另按 Run 冻结的工具声明核对目录及结果。数值步长遵循[工作流的十进制规则](workflow-contract.md#输入与标题)，不能以浮点商的近似值代替整倍数判断。独立实现的插件或客户端应在各自的协议边界验证相同样例；接入回归见[工具线格式测试](../backend/tests/test_plugin_wire_contracts.py)。
+
+工具目录、请求及结果中的数字必须有限。不能将解析溢出的数值当作合法的 `null`。Core 不分派目录与冻结声明不符的调用；共享 runtime 还会核对原始 HTTP 请求中的数值，在调用业务处理器前拒绝溢出。
+
 ## 发布描述
 
 [发布模型](../backend/app/domain/tool_contracts.py)区分不可变制品身份和工具合同。`contractDigest` 基于按工具 ID 排序、规范化后的完整声明，不是制品摘要。
+
+共享 runtime 生成新发布的摘要前，将工具输入输出 schema 中数值为整数的浮点数写作十进制整数（含负零），不改变 `timeoutSeconds` 等协议字段的类型。Core 将大指数按序列化十进制值展开后再核对摘要。安装页接受发布对象或包含 `release` 的文件，按原 JSON 提交发布对象，不经浏览器数值重写。即使外层指定 `enabled: true`，登记后也仍须单独启用。摘要不匹配的声明会被拒绝；历史页面与结果链接仍验证冻结发布摘要和链接约束，不用当前发布替换旧声明。
+
+工具目录和调用校验都将每层对象省略的 `unevaluatedProperties` 补为 `false`，省略的 `properties` 补为空对象。这个显式闭合的视图不改写发布描述或合同摘要。
 
 MCP 地址和绝对页面地址只接受不带凭据、查询或片段的 HTTP(S) URL；页面还可用下述挂载基址。
 
@@ -87,7 +95,7 @@ Finance 的任务报告和 Notes 写入必须把业务效果与不可变回执�
 
 MCP `notifications/cancelled` 必须与当前 `tools/call` 的请求、协议和会话身份匹配。插件尽力停止对应工作，但同步调用或已提交事务仍可能完成。通知和断连都不证明已回滚；Core 只在有界时间内尝试发送，失败时保留操作身份和未确认效果，不盲目重写。
 
-读操作默认取新数据；跨 Run 缓存只由 Agent 显式声明并由 Core 处理，插件不得在新 Run 的 provider 失败时悄悄返回先前 Run 的值。
+读操作默认取新数据；跨 Run 缓存只由 Agent 显式声明并由 Core 处理。缓存内容不符合当前输出声明时按未命中处理，重新读取并校验；缓存存储或完整性错误不按未命中处理。插件不得在新 Run 的 provider 失败时悄悄返回先前 Run 的值。
 
 ## Notes 来源与检索合同
 

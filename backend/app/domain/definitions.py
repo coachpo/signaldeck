@@ -4,11 +4,11 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Literal
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, ValidationInfo, field_validator, model_validator
 
 from app.domain.mappings import validate_condition, validate_mapping
 from app.domain.presentation import WorkflowPresentation
-from app.domain.schema_contract import validate_schema
+from app.domain.schema_contract import SNAPSHOT_CONTEXT, validate_schema
 from app.domain.tool_contracts import QUALIFIED_ID, ToolReadCachePolicy
 from app.schemas.common import CamelModel
 
@@ -67,8 +67,8 @@ class AgentDefinition(CamelModel):
 
     @field_validator("input_schema", "output_schema")
     @classmethod
-    def check_schema(cls, value: dict[str, Any]) -> dict[str, Any]:
-        validate_schema(value)
+    def check_schema(cls, value: dict[str, Any], info: ValidationInfo) -> dict[str, Any]:
+        validate_schema(value, stored=info.context is SNAPSHOT_CONTEXT)
         return value
 
     @model_validator(mode="after")
@@ -134,8 +134,8 @@ class WorkflowDefinition(CamelModel):
 
     @field_validator("input_schema", "output_schema")
     @classmethod
-    def check_schema(cls, value: dict[str, Any]) -> dict[str, Any]:
-        validate_schema(value)
+    def check_schema(cls, value: dict[str, Any], info: ValidationInfo) -> dict[str, Any]:
+        validate_schema(value, stored=info.context is SNAPSHOT_CONTEXT)
         return value
 
     @field_validator("output_mapping")
@@ -156,6 +156,11 @@ class PackageDefinition(CamelModel):
     metadata: PackageMetadata
     agents: dict[Key, AgentDefinition] = Field(min_length=1, max_length=1000)
     workflows: dict[Key, WorkflowDefinition] = Field(min_length=1, max_length=1000)
+
+    @classmethod
+    def from_snapshot(cls, definition: dict[str, Any]) -> PackageDefinition:
+        """Read a persisted revision for display without approving it for new execution."""
+        return cls.model_validate(definition, context=SNAPSHOT_CONTEXT)
 
 
 class DependencyEdge(CamelModel):

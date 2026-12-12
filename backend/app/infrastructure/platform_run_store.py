@@ -20,6 +20,8 @@ from app.domain.execution import (
     RunSummary,
     StartCommand,
 )
+from app.domain.launch_bindings import launch_parameters
+from app.domain.schema_contract import json_equal
 from app.domain.tool_contracts import canonical_digest
 from app.infrastructure.evidence_payloads import persist_value
 from app.infrastructure.platform_models import CommandRow, EvidenceRow, RunRow
@@ -40,6 +42,14 @@ def read_start_admission(session: Session, run_id: str) -> tuple[bool, str | Non
         receipt.delivered_at is not None and receipt.rejection_code is None,
         receipt.rejection_code,
     )
+
+
+def _launch_digest(payload: dict[str, Any]) -> str:
+    intent = {key: payload[key] for key in ("packageKey", "workflowKey", "origin")}
+    intent["parameters"] = launch_parameters(payload["parameters"])
+    if payload.get("executionOptions", {}).get("agentBudgets"):
+        intent["executionOptions"] = payload["executionOptions"]
+    return canonical_digest(intent)
 
 
 class PlatformRunStore(PlatformProjectionStore):
@@ -65,17 +75,14 @@ class PlatformRunStore(PlatformProjectionStore):
 
     def create_run(self, spec: ResolvedRunSpec, launch_id: str) -> RunSummary:
         payload = spec.model_dump(mode="json", by_alias=True)
-        intent = {
-            key: payload[key] for key in ("packageKey", "workflowKey", "parameters", "origin")
-        }
-        if spec.execution_options.agent_budgets:
-            intent["executionOptions"] = payload["executionOptions"]
-        digest = canonical_digest(intent)
+        digest = _launch_digest(payload)
         with self.session_factory() as session, session.begin():
             lock_identity(session, "launch:" + launch_id)
             existing = session.scalar(select(RunRow).where(RunRow.launch_id == launch_id))
             if existing is not None:
-                if existing.launch_digest != digest:
+                # Older commands hashed the original number spelling. Check the
+                # entire frozen intent under the same rules without rewriting it.
+                if existing.launch_digest != digest and _launch_digest(existing.spec) != digest:
                     raise ApplicationError(
                         "launch_identity_conflict",
                         "Launch identity has different input",
@@ -211,7 +218,11 @@ class PlatformRunStore(PlatformProjectionStore):
             if row is None:
                 raise ApplicationError("run_not_found", "Run is unavailable", status=404)
             if row.status in {"succeeded", "failed", "cancelled", "timed_out"}:
-                if (row.status, row.output, row.error_code) != (status, output, error_code):
+                if (
+                    row.status != status
+                    or not json_equal(row.output, output)
+                    or row.error_code != error_code
+                ):
                     raise ApplicationError(
                         "run_result_conflict", "Terminal run result is immutable", status=409
                     )

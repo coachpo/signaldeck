@@ -118,10 +118,21 @@ class TemporalScheduleService:
     async def trigger(self, schedule_id: str, trigger_id: str) -> ScheduleTriggerReceipt:
         if not trigger_id.strip() or len(trigger_id) > 200:
             raise ApplicationError("trigger_identity_invalid", "A trigger identity is required")
-        receipt = self.store.request_trigger(schedule_id, trigger_id)
-        if receipt.status == "accepted":
+        receipt = self.store.trigger_receipt(schedule_id, trigger_id)
+        if receipt is not None and receipt.status == "accepted":
             return receipt
-        await self.store.synchronize(schedule_id, self._apply, self.task_queue)
+        # A rejected calendar must not leave a new command for a later, repaired
+        # schedule. Pending commands still need the current Core's queue.
+        try:
+            await self.store.synchronize(schedule_id, self._apply, self.task_queue)
+        except ApplicationError as error:
+            if receipt is not None and error.code == "schedule_invalid":
+                raise ApplicationError(
+                    "schedule_pending", "Trigger delivery is still pending", status=503
+                ) from None
+            raise
+        if receipt is None:
+            self.store.request_trigger(schedule_id, trigger_id)
         return await self._deliver_trigger(schedule_id, trigger_id)
 
     async def _deliver_trigger(self, schedule_id: str, trigger_id: str) -> ScheduleTriggerReceipt:
@@ -148,9 +159,16 @@ class TemporalScheduleService:
                     timeout=timedelta(seconds=10),
                 )
             except Exception as exc:
-                raise _failure(exc) from None
+                # The dispatcher still owns this durable request. Even a rejected
+                # patch must not tell the caller it can start a different trigger.
+                failure = _failure(exc)
+                if failure.code == "schedule_invalid":
+                    raise ApplicationError(
+                        "schedule_pending", "Trigger delivery is still pending", status=503
+                    ) from None
+                raise failure from None
 
-        return await self.store.deliver_trigger(schedule_id, trigger_id, send)
+        return await self.store.deliver_trigger(schedule_id, trigger_id, send, self.task_queue)
 
     async def reconcile(self) -> dict[str, int]:
         synchronized, failed = 0, 0

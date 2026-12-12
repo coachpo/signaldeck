@@ -103,7 +103,7 @@ const children: Definition[] = [
     { parent: packageParent, fullHeight: true },
   ),
   route(
-    "workflow-packages/:packageId",
+    "workflow-packages/:packageId/edit?",
     "编辑工作流",
     "Workflow",
     async () => ({
@@ -139,7 +139,7 @@ const children: Definition[] = [
     { parent: scheduleParent, fullHeight: true },
   ),
   route(
-    "scheduled-tasks/:scheduleId",
+    "scheduled-tasks/:scheduleId/edit?",
     "重复安排",
     "ClipboardList",
     async () => ({

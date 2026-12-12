@@ -168,6 +168,13 @@ test("schedule retains timezone, overlap, synchronization state and trigger prov
       (fire: { runId: string }) => fire.runId === run.id,
     ),
   ).toBe(true);
+  await page.goto(`/runs/${run.id}`);
+  await page.getByRole("link", { name: "查看重复安排" }).click();
+  await expect(page.getByText("安排已删除", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: /保存安排|立即执行|删除安排/ })).toHaveCount(0);
+  await page.getByRole("button", { name: "刷新执行记录" }).click();
+  await page.getByRole("article").getByRole("link", { name: "查看结果" }).click();
+  await expect(page).toHaveURL(`/runs/${run.id}`);
   await recordEvidence(testInfo, "schedule-success-and-retained-provenance", {
     createdSchedule: schedule,
     appliedSchedule,

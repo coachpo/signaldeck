@@ -22,7 +22,12 @@ from temporalio.exceptions import ApplicationError, is_cancelled_exception
 
 with workflow.unsafe.imports_passed_through():
     from app.domain.schema_contract import validate_value
-    from app.domain.tool_contracts import PluginRelease, ToolCatalog, ToolInvocationContext
+    from app.domain.tool_contracts import (
+        PluginRelease,
+        ToolCatalog,
+        ToolInvocationContext,
+        canonical_digest,
+    )
     from app.infrastructure.temporal_cancellation import await_cancel_once
     from app.infrastructure.temporal_failures import failure_code
     from app.infrastructure.temporal_ports import ToolInvoker
@@ -95,11 +100,16 @@ class FrozenToolset(AbstractToolset[dict[str, Any]]):
         tool_id = ctx.deps["toolAliases"].get(name)
         if tool_id is None:
             raise ApplicationError("tool_alias_invalid", non_retryable=True)
+        operation_id = f"{ctx.deps['invocationId']}:tool:{ctx.run_step}:{ctx.tool_call_id}"
+        # Both the plugin journal and operation query accept at most 200 characters.
+        # Keep the entire call identity in the digest; a shared prefix is not unique.
+        if len(operation_id) > 200:
+            operation_id = canonical_digest(operation_id)
         context = ToolInvocationContext(
             run_id=ctx.deps["runId"],
             node_id=ctx.deps["nodeId"],
             invocation_id=ctx.deps["invocationId"],
-            operation_id=f"{ctx.deps['invocationId']}:tool:{ctx.run_step}:{ctx.tool_call_id}",
+            operation_id=operation_id,
             deadline=datetime.fromisoformat(ctx.deps["deadline"]),
             tool_grants=tuple(definition["tools"]),
             resource_grants=tuple(definition["resources"]),

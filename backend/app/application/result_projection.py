@@ -14,9 +14,13 @@ _MISSING = object()
 _PACKED = object()
 
 
+def _is_artifact(value: Any) -> bool:
+    return isinstance(value, dict) and set(value) == {"$artifact"}
+
+
 def selected(value: Any, path: list[str]) -> Any:
     for part in path:
-        if isinstance(value, dict) and set(value) == {"$artifact"}:
+        if _is_artifact(value):
             return _PACKED
         if isinstance(value, dict) and part in value:
             value = value[part]
@@ -56,7 +60,7 @@ def project_result(run: RunDetail) -> ResultRead:
         origin=run.origin,
         error_code=run.error_code,
     )
-    package = PackageDefinition.model_validate(run.spec.definition)
+    package = PackageDefinition.from_snapshot(run.spec.definition)
     workflow = package.workflows[run.workflow_key]
 
     def step_label(node_id: str) -> str:
@@ -149,7 +153,7 @@ def project_result(run: RunDetail) -> ResultRead:
 
     def artifacts(value: Any, item: ExecutionEvidence | None = None) -> None:
         if isinstance(value, dict):
-            if set(value) == {"$artifact"}:
+            if _is_artifact(value):
                 identity = (str(value["$artifact"]), item.id if item else None)
                 if identity not in seen:
                     seen.add(identity)
@@ -225,7 +229,7 @@ def project_result(run: RunDetail) -> ResultRead:
                 )
                 if tool_evidence:
                     for raw in run.spec.plugin_releases:
-                        release = PluginRelease.model_validate(raw)
+                        release = PluginRelease.from_snapshot(raw)
                         tool = next((t for t in release.tools if t.tool_id == tool_id), None)
                         link = (
                             next(
@@ -273,7 +277,7 @@ def project_result(run: RunDetail) -> ResultRead:
                                 )
                 if href is None:
                     value = _PACKED if packed_binding else _MISSING
-            if value is _PACKED or (isinstance(value, dict) and set(value) == {"$artifact"}):
+            if value is _PACKED or _is_artifact(value):
                 result.deferred_sections.append(declaration["label"])
                 continue
             if value is _MISSING:
@@ -314,9 +318,11 @@ def project_result(run: RunDetail) -> ResultRead:
                     str(v) for v in (value if isinstance(value, list) else [value])
                 )
     else:
-        if run.output is not None or run.status == "succeeded":
+        if (run.output is not None or run.status == "succeeded") and not _is_artifact(run.output):
             result.sections.append(section("value", "任务结果", run.output))
         for item in confirmed:
+            if _is_artifact(item.output):
+                continue
             result_label = "步骤结果" if item.kind == "node" else "服务结果"
             result.sections.append(
                 section(

@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 from pydantic import Field, field_validator, model_validator
 
 from app.domain.model_diagnostics import ModelObservation
+from app.domain.schema_contract import encode_finite_json
 from app.schemas.common import CamelModel
 
 
@@ -80,6 +81,7 @@ class ToolResourceConfiguration(CamelModel):
     @classmethod
     def non_sensitive_scope(cls, value: dict[str, Any]) -> dict[str, Any]:
         reject_credential_fields(value)
+        encode_finite_json(value, "$.config.scope")
         return value
 
 

@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 import { ThemeProvider } from "@/components/theme-provider";
 import { storeExpert, storeTheme } from "@/lib/display-preferences";
 import { queryKeys } from "@/lib/query-keys";
+import { hasRetainedWork } from "@/lib/retained-work";
 import type { PluginPage } from "@/lib/api/plugin-pages";
 import { PluginHost } from "./plugin-host";
 import { localPath, ownedPluginUrl, PLUGIN_UI_PROTOCOL, pluginRoute } from "./navigation";
@@ -25,6 +26,19 @@ function message(frame: HTMLIFrameElement, data: object, overrides: Partial<Mess
 }
 
 describe("generic plugin host", () => {
+  it("keeps a busy plugin protected against document recovery until it reports idle", async () => {
+    setup();
+    const frame = await screen.findByTitle<HTMLIFrameElement>("访谈");
+    message(frame, { type: "ready" });
+    message(frame, { type: "state", dirty: false, busy: true });
+    expect(hasRetainedWork()).toBe(true);
+    fireEvent.click(screen.getByRole("link", { name: "查看结果" }));
+    await screen.findByRole("link", { name: "打开详情" });
+    expect(window.dispatchEvent(new Event("beforeunload", { cancelable: true }))).toBe(false);
+    message(frame, { type: "state", dirty: false, busy: false });
+    expect(hasRetainedWork()).toBe(false);
+    expect(window.dispatchEvent(new Event("beforeunload", { cancelable: true }))).toBe(true);
+  });
   it("boots a deep route through the mounted root and delegates its full location", async () => {
     setup();
     const frame = await screen.findByTitle<HTMLIFrameElement>("访谈");

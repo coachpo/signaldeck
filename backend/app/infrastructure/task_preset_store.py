@@ -14,9 +14,14 @@ from sqlalchemy.orm import Mapped, Session, column_property, mapped_column
 from app.domain.budgets import ExecutionOptions, resolve_agent_budgets
 from app.domain.definitions import PackageDefinition
 from app.domain.execution import ApplicationError
-from app.domain.schema_contract import DomainValidationError, reject, validate_value
-from app.infrastructure.platform_models import PackagePointerRow, PackageRevisionRow, PlatformBase
-from app.infrastructure.platform_store import PlatformStore
+from app.domain.schema_contract import DomainValidationError, json_equal, reject, validate_value
+from app.infrastructure.platform_models import (
+    BusinessJSONB,
+    PackagePointerRow,
+    PackageRevisionRow,
+    PlatformBase,
+)
+from app.infrastructure.platform_store import PlatformStore, package_revision
 from app.infrastructure.platform_transactions import lock_identity
 from app.schemas.task_presets import TaskPresetCreate, TaskPresetRead, TaskPresetUpdate
 
@@ -28,7 +33,7 @@ class TaskPresetRow(PlatformBase):
     package_key: Mapped[str] = mapped_column(String)
     workflow_key: Mapped[str] = mapped_column(String)
     package_hash: Mapped[str] = mapped_column(String)
-    parameters: Mapped[JsonValue] = mapped_column(JSONB, nullable=True)
+    parameters: Mapped[JsonValue] = mapped_column(BusinessJSONB, nullable=True)
     explicit_null: Mapped[bool] = column_property(parameters.is_(None))
     is_favorite: Mapped[bool] = mapped_column(Boolean)
     is_pinned: Mapped[bool] = mapped_column(Boolean)
@@ -77,16 +82,17 @@ class TaskPresetStore:
     def __init__(self, platform: PlatformStore):
         self.platform = platform
 
-    def _read(self, row: TaskPresetRow) -> TaskPresetRead:
-        with self.platform.session_factory() as session:
-            execution = session.get(TaskPresetExecutionRow, row.id)
-            options = ExecutionOptions.model_validate(
-                {} if execution is None else execution.execution_options
-            )
+    @staticmethod
+    def _read(
+        session: Session, row: TaskPresetRow, execution: TaskPresetExecutionRow | None
+    ) -> TaskPresetRead:
+        options = ExecutionOptions.model_validate(
+            {} if execution is None else execution.execution_options
+        )
         has_parameters = row.parameters is not None or row.explicit_null
-        current = self.platform.get_package(row.package_key)
+        current = package_revision(session, row.package_key)
         workflow = (
-            None if current is None else current["definition"]["workflows"].get(row.workflow_key)
+            None if current is None else current.definition["workflows"].get(row.workflow_key)
         )
         status = "unavailable"
         errors = []
@@ -95,7 +101,7 @@ class TaskPresetStore:
             status = "valid" if has_parameters else "not_applicable"
             try:
                 resolve_agent_budgets(
-                    PackageDefinition.model_validate(current["definition"]),
+                    PackageDefinition.from_snapshot(current.definition),
                     row.workflow_key,
                     options,
                 )
@@ -130,8 +136,8 @@ class TaskPresetStore:
                 },
                 "has_parameters": has_parameters,
                 "execution_options": options,
-                "current_package_hash": None if current is None else current["packageHash"],
-                "needs_revalidation": current is None or current["packageHash"] != row.package_hash,
+                "current_package_hash": None if current is None else current.package_hash,
+                "needs_revalidation": current is None or current.package_hash != row.package_hash,
                 "validation_status": status,
                 "validation_errors": errors,
             }
@@ -140,9 +146,11 @@ class TaskPresetStore:
     def list(self) -> list[TaskPresetRead]:
         with self.platform.session_factory() as session:
             return [
-                self._read(row)
-                for row in session.scalars(
-                    select(TaskPresetRow).order_by(
+                self._read(session, row, execution)
+                for row, execution in session.execute(
+                    select(TaskPresetRow, TaskPresetExecutionRow)
+                    .outerjoin(TaskPresetExecutionRow)
+                    .order_by(
                         TaskPresetRow.is_pinned.desc(),
                         TaskPresetRow.is_favorite.desc(),
                         TaskPresetRow.updated_at.desc(),
@@ -153,10 +161,19 @@ class TaskPresetStore:
 
     def get(self, preset_id: str) -> TaskPresetRead:
         with self.platform.session_factory() as session:
-            row = session.get(TaskPresetRow, preset_id)
-            if row is None:
-                raise ApplicationError("preset_not_found", "Saved task is unavailable", status=404)
-            return self._read(row)
+            return self._get(session, preset_id)
+
+    def _get(self, session: Session, preset_id: str) -> TaskPresetRead:
+        # Parameters and their budget overrides describe a single saved choice.
+        pair = session.execute(
+            select(TaskPresetRow, TaskPresetExecutionRow)
+            .outerjoin(TaskPresetExecutionRow)
+            .where(TaskPresetRow.id == preset_id)
+            .execution_options(populate_existing=True)
+        ).one_or_none()
+        if pair is None:
+            raise ApplicationError("preset_not_found", "Saved task is unavailable", status=404)
+        return self._read(session, *pair)
 
     def save(
         self, payload: TaskPresetCreate | TaskPresetUpdate, preset_id: str | None = None
@@ -178,7 +195,8 @@ class TaskPresetStore:
                 saved_id = row.id
             else:
                 saved_id = self._save_inputs(session, row, payload)
-        return self.get(saved_id)
+            session.flush()
+            return self._get(session, saved_id)
 
     @staticmethod
     def _keeps_inputs(
@@ -191,7 +209,7 @@ class TaskPresetStore:
         return (
             payload.package_hash == row.package_hash
             and payload.has_parameters == (row.parameters is not None or row.explicit_null)
-            and payload.parameters == row.parameters
+            and json_equal(payload.parameters, row.parameters)
             and payload.execution_options == options
         )
 

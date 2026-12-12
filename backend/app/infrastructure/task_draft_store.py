@@ -6,12 +6,18 @@ from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import DateTime, Integer, String, select
-from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, Session, mapped_column
 
+from app.domain.definitions import PackageDefinition
 from app.domain.execution import ApplicationError
-from app.infrastructure.platform_models import PlatformBase, RunRow
-from app.infrastructure.platform_store import PlatformStore
+from app.domain.schema_contract import encode_finite_json, json_equal
+from app.infrastructure.platform_models import (
+    BusinessJSONB,
+    PackagePointerRow,
+    PlatformBase,
+    RunRow,
+)
+from app.infrastructure.platform_store import PlatformStore, package_revision
 from app.infrastructure.platform_transactions import lock_identity
 from app.schemas.task_drafts import TaskDraftRead, TaskDraftWrite
 
@@ -20,13 +26,13 @@ class TaskDraftRow(PlatformBase):
     __tablename__ = "platform_task_drafts"
     id: Mapped[str] = mapped_column(String, primary_key=True)
     revision: Mapped[int] = mapped_column(Integer)
-    payload: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    payload: Mapped[dict[str, Any]] = mapped_column(BusinessJSONB)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
 def reject_credentials(payload: TaskDraftWrite) -> None:
     # Scan JSON key tokens even in unfinished text; do not echo values in errors.
-    text = json.dumps(payload.parameters) + "\n" + (payload.json_text or "")
+    text = encode_finite_json(payload.parameters, "$.parameters") + "\n" + (payload.json_text or "")
     for token in re.findall(r'"((?:[^"\\]|\\.)*)"\s*:', text):
         try:
             key = json.loads('"' + token + '"')
@@ -53,12 +59,14 @@ class TaskDraftStore:
     def __init__(self, platform: PlatformStore):
         self.platform = platform
 
-    def _read(self, row: TaskDraftRow) -> TaskDraftRead:
+    @staticmethod
+    def _read(session: Session, row: TaskDraftRow) -> TaskDraftRead:
         payload = row.payload
-        package = self.platform.get_package(payload["package_key"], payload["package_hash"])
+        package = package_revision(session, payload["package_key"], payload["package_hash"])
         assert package is not None
-        current = self.platform.get_package(payload["package_key"])
-        current_hash = None if current is None else current["packageHash"]
+        frozen = PackageDefinition.from_snapshot(package.definition)
+        current = session.get(PackagePointerRow, payload["package_key"])
+        current_hash = None if current is None else current.package_hash
         return TaskDraftRead.model_validate(
             {
                 **payload,
@@ -67,8 +75,8 @@ class TaskDraftStore:
                 "updated_at": row.updated_at,
                 "current_package_hash": current_hash,
                 "needs_revalidation": current_hash != payload["package_hash"],
-                "workflow": package["definition"]["workflows"][payload["workflow_key"]],
-                "agents": package["definition"]["agents"],
+                "workflow": frozen.workflows[payload["workflow_key"]],
+                "agents": frozen.agents,
             }
         )
 
@@ -77,12 +85,12 @@ class TaskDraftStore:
             row = session.get(TaskDraftRow, identity)
             if row is None:
                 raise ApplicationError("draft_not_found", "Draft is unavailable", status=404)
-            return self._read(row)
+            return self._read(session, row)
 
     def list(self) -> list[TaskDraftRead]:
         with self.platform.session_factory() as session:
             return [
-                self._read(row)
+                self._read(session, row)
                 for row in session.scalars(
                     select(TaskDraftRow).order_by(TaskDraftRow.updated_at.desc(), TaskDraftRow.id)
                 )
@@ -122,8 +130,8 @@ class TaskDraftStore:
                     {**row.payload, "revision": row.revision}
                 ).model_dump(mode="json", exclude={"revision"})
             )
-            if row is not None and stored == data:
-                return self._read(row)
+            if row is not None and json_equal(stored, data):
+                return self._read(session, row)
             if payload.revision != (0 if row is None else row.revision):
                 raise ApplicationError(
                     "draft_conflict",
@@ -133,9 +141,7 @@ class TaskDraftStore:
             if row is not None and row.payload["pending"]:
                 assert stored is not None
                 stable = {k: v for k, v in stored.items() if k not in {"pending", "binding_token"}}
-                if stable != {
-                    k: v for k, v in data.items() if k not in {"pending", "binding_token"}
-                }:
+                if not json_equal(stable, {key: data[key] for key in stable}):
                     raise ApplicationError(
                         "draft_pending", "Resolve the pending launch before editing", status=409
                     )
@@ -145,7 +151,11 @@ class TaskDraftStore:
             row.payload = data
             row.revision += 1
             row.updated_at = datetime.now(UTC)
-        return self.get(identity)
+            # A later editor can commit as soon as the lock is released. Its
+            # revision must never become this caller's next write precondition.
+            session.flush()
+            session.refresh(row)
+            return self._read(session, row)
 
     def delete(self, identity: str, revision: int) -> None:
         with self.platform.session_factory() as session, session.begin():

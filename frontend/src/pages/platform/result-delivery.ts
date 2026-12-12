@@ -1,9 +1,10 @@
-import type { RunResult } from "@/lib/types/result";
+import type { ResultAttachment, RunResult } from "@/lib/types/result";
 import type { ArtifactRef, Json, RunDetail } from "@/lib/types/workflow-platform";
 import { findArtifacts } from "./artifact-references";
 import { safePluginPageUrl } from "./plugin-links";
 import { originLabels, resultStatusLabels, contentStatusLabels } from "./result-labels";
 import { artifactPresentation, type ArtifactPresentation } from "./result-artifact-presentation";
+import { runWorkflow } from "./result-context";
 import { fenced } from "./result-text";
 import { groupResultSections, type SectionSource } from "./result-section-groups";
 export { fenced } from "./result-text";
@@ -17,15 +18,25 @@ export type ConfirmedContent = {
   evidenceId?: string | null;
   presentation?: ArtifactPresentation;
   aliases?: string[];
+  positions?: string[];
   sources?: SectionSource[];
 };
+
+/** Equal stored bytes may have different frozen selectors at different sources. */
+export function attachmentKey(attachment: ResultAttachment, digest = findArtifacts(attachment.reference)[0]?.ref.digest) {
+  return `artifact:${digest}:${attachment.evidenceId ?? ""}`;
+}
 
 /** Consume only the server's frozen, confirmed projection; never inspect model attempts. */
 export function confirmedContents(result: RunResult, run?: RunDetail): ConfirmedContent[] {
   const sections = result.sections ?? [];
-  const content: ConfirmedContent[] = groupResultSections(sections, run).map(({ section, index, sources }) => ({
-    id: `section:${index}`, label: section.label, evidenceId: section.evidenceId,
-    aliases: sources.map((source) => `section:${source.index}`), sources,
+  // Generic results omit packed outputs from the inline list. A positional
+  // link cannot tell whether an attachment occupied an earlier section.
+  const canUsePositions = !result.attachments.length || (run && runWorkflow(run)?.presentation);
+  const content: ConfirmedContent[] = groupResultSections(sections, run).map(({ section, sources }) => ({
+    id: sources[0].id, label: section.label, evidenceId: section.evidenceId,
+    aliases: sources.map((source) => source.id), sources,
+    positions: canUsePositions ? sources.map((source) => `section:${source.index}`) : undefined,
     format: section.kind === "receipt" ? "text" : section.kind === "link" || (section.kind === "markdown" && typeof section.value === "string") ? "markdown" : typeof section.value === "string" ? "text" : "json",
     text: section.kind === "receipt" ? "此项保存已确认。" : typeof section.value === "string" && section.kind !== "link"
       ? section.value
@@ -40,7 +51,7 @@ export function confirmedContents(result: RunResult, run?: RunDetail): Confirmed
   result.attachments.forEach((attachment, i) => {
     findArtifacts(attachment.reference).forEach(({ ref }, j) => {
       const presentation = artifactPresentation(run, attachment, ref.digest);
-      content.push({ id: `artifact:${i}:${j}`, label: attachment.label, artifact: ref,
+      content.push({ id: attachmentKey(attachment, ref.digest), positions: [`artifact:${i}:${j}`], label: attachment.label, artifact: ref,
         presentation,
         evidenceId: attachment.evidenceId,
         format: presentation ? "markdown" : ref.mediaType.includes("json") ? "json" : ref.mediaType.startsWith("text/") ? "markdown" : "text" });

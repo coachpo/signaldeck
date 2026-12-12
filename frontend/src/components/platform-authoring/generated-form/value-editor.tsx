@@ -138,14 +138,16 @@ type ValueNodeProps = Omit<ValueEditorProps, "value" | "onValidityChange"> & {
   required?: boolean;
 };
 
-function inputRequirement(schema: JsonObject, required: boolean): string {
-  if (!required) return "可选";
-  if (inputValueIssues(schema, null).length === 0) return "允许空值";
-  if (
-    inputValueIssues(schema, "").length === 0 ||
-    inputValueIssues(schema, []).length === 0
-  ) return "可留空";
-  return "必填";
+function inputRequirement(schema: JsonObject, required: boolean) {
+  if (!required) return { label: "可选" };
+  if (inputValueIssues(schema, null).length === 0) return { label: "允许空值" };
+  if (inputValueIssues(schema, "").length === 0)
+    return { label: "可留空", empty: { value: "", name: "空文本" } };
+  if (inputValueIssues(schema, []).length === 0)
+    return { label: "可留空", empty: { value: [], name: "空列表" } };
+  if (schema.type === "object" && inputValueIssues(schema, {}).length === 0)
+    return { label: "可留空", empty: { value: {}, name: "空字段组" } };
+  return { label: "必填" };
 }
 
 function ValueNode({
@@ -163,6 +165,10 @@ function ValueNode({
   const [multiline, setMultiline] = useState(false);
   const [alternatives, setAlternatives] = useState<Record<string, Json>>({});
   const title = inputLabel(schema, label);
+  const requirement =
+    required === undefined ? undefined : inputRequirement(schema, required);
+  const empty = requirement?.empty;
+  const predefined = Object.hasOwn(schema, "const") || Array.isArray(schema.enum);
   const description =
     typeof schema.description === "string" ? schema.description : undefined;
   const localIssues = issues.filter((issue) =>
@@ -350,7 +356,7 @@ function ValueNode({
     const generic = schema.type === undefined;
     control = (
       <div className="flex flex-col gap-3">
-        {names.length === 0 && (
+        {names.length === 0 && value !== undefined && (
           <p className="text-sm text-muted-foreground">
             {generic ? "尚未添加字段。" : "此项无需填写字段。"}
           </p>
@@ -394,7 +400,7 @@ function ValueNode({
                   {child({
                     label: fieldTitle,
                     schema: field,
-                    value: object[key],
+                    value: present ? object[key] : undefined,
                     required: needed,
                     path: [...path, key],
                     onChange: (next) => onChange({ ...object, [key]: next }),
@@ -597,24 +603,21 @@ function ValueNode({
     <section className="flex min-w-0 flex-col gap-3 rounded-md border border-border/70 bg-card p-4">
       <div className="flex items-center gap-2">
         <p className="text-sm font-medium">{title}</p>
-        {required !== undefined && (
+        {requirement && (
           <span className="text-xs text-muted-foreground">
-            {inputRequirement(schema, required)}
+            {requirement.label}
           </span>
         )}
       </div>
       {description && (
         <p className="text-sm text-muted-foreground">{description}</p>
       )}
-      {scalarMismatch &&
-        !Object.hasOwn(schema, "const") &&
-        !Array.isArray(schema.enum) && (
-          <ValueSummary label="原有内容" value={value!} />
-        )}
+      {scalarMismatch && !predefined && (
+        <ValueSummary label="原有内容" value={value!} />
+      )}
       {schema.type === undefined &&
         !branches.length &&
-        !Object.hasOwn(schema, "const") &&
-        !Array.isArray(schema.enum) && (
+        !predefined && (
           <Choice
             label={`${title}内容类型`}
             value={kind}
@@ -634,6 +637,19 @@ function ValueNode({
           />
         )}
       {control}
+      {value === undefined && empty && !predefined && (
+        <Button
+          type="button"
+          className="self-start"
+          variant="outline"
+          size="sm"
+          disabled={disabled}
+          aria-label={`将${title}设为${empty.name}`}
+          onClick={() => onChange(empty.value)}
+        >
+          设为{empty.name}
+        </Button>
+      )}
       {localIssues.map((issue) => (
         <p
           key={issue.message}

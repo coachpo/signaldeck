@@ -1,11 +1,71 @@
 """Notes reads preserve immutable records and use literal, collection-scoped cursors."""
 
+import asyncio
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlparse
 
+import httpx
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import text
+from temporalio.exceptions import ApplicationError
 
+from app.domain.tool_contracts import PluginRelease
+from app.infrastructure.mcp_transport import McpToolTransport
+from app.infrastructure.temporal_agent import FrozenToolset
 from tests.test_independent_plugins import descriptor, invocation, notes_app
+
+
+def test_long_model_operation_is_queryable_and_replays_one_note(database_url):
+    class Headers:
+        async def resolve(self, plugin_id, resources):
+            return {}
+
+    async def scenario(app):
+        release = PluginRelease.model_validate(descriptor(app))
+        create = next(t for t in release.tools if t.tool_id == "example/notes/create")
+        transport = McpToolTransport(Headers(), httpx.ASGITransport(app=app))
+        deps = invocation(create.tool_id)
+        node = "n" * 120
+        deps.update(
+            nodeId=node,
+            invocationId=f"{deps['runId']}:{node}:agent:1",
+            toolAliases={"save": create.tool_id},
+            agent={"tools": [create.tool_id], "resources": ["notes-workspace"]},
+            resourceBindings={
+                "notes-workspace": {"pluginId": release.plugin_id, "scope": {"collection": "test"}}
+            },
+        )
+        contexts = []
+
+        async def invoke(_bindings, tool_id, arguments, context):
+            assert tool_id == create.tool_id
+            contexts.append(context)
+            return await transport.execute(release, create, arguments, context)
+
+        tools = FrozenToolset(invoke)
+        ctx = SimpleNamespace(deps=deps, run_step=1, tool_call_id="call-" + "x" * 80)
+        payload = {"title": "Long operation", "text": "confirmed"}
+        async with app.router.lifespan_context(app):
+            first = await tools.call_tool("save", payload, ctx, None)
+            assert first["id"] == contexts[0].operation_id and len(first["id"]) <= 200
+            receipt = await transport.query(release, create, contexts[0])
+            assert receipt.status == "succeeded" and receipt.output == first
+            assert await tools.call_tool("save", payload, ctx, None) == first
+            with pytest.raises(ApplicationError, match="plugin_operation_error"):
+                await tools.call_tool("save", {**payload, "text": "conflict"}, ctx, None)
+            ctx.tool_call_id += "b"
+            second = await tools.call_tool("save", payload, ctx, None)
+            assert first["id"] != second["id"]
+            with app.state.engine.connect() as connection:
+                assert connection.scalar(text("SELECT count(*) FROM notes")) == 2
+                assert connection.scalar(text("SELECT count(*) FROM plugin_operations")) == 2
+
+    app = notes_app(database_url)
+    try:
+        asyncio.run(scenario(app))
+    finally:
+        app.state.engine.dispose()
 
 
 def test_notes_workspace_literal_search_pagination_and_encoded_identity(database_url):

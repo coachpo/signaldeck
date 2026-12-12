@@ -1,9 +1,36 @@
 import { expect, test, type Page } from "@playwright/test";
+import { createHash } from "node:crypto";
 import { apiBase, seed } from "./platform-fixtures";
 async function roundtrip(page: Page) {
   const mode = page.getByRole("switch", { name: "专家模式", exact: true });
   await mode.check(); await mode.uncheck(); await mode.check();
 }
+test("installation preserves the original numeric contract and never enables a service from a file", async ({ page }) => {
+  const suffix = crypto.randomUUID().slice(0, 8);
+  const pluginId = `example/numeric-${suffix}`;
+  const title = `数值试验服务 ${suffix}`;
+  // Frozen sorted JSON from an older publisher. Neither 0.0 nor this exact
+  // integer would survive a JSON.parse / JSON.stringify round trip.
+  const schema = '{"properties":{"amount":{"const":100000000000000000000001,"minimum":0.0,"type":"integer"}},"type":"object"}';
+  const tools = `[{"description":"Legacy","effect":"read","inputSchema":${schema},"maxAttempts":1,"outputSchema":{"type":"object"},"ownerPluginId":"${pluginId}","resourceRequirements":[],"timeoutSeconds":30.0,"toolId":"${pluginId}/read"}]`;
+  const digest = "sha256:" + createHash("sha256").update(tools).digest("hex");
+  const file = `{"enabled":true,"release":{"pluginId":"${pluginId}","releaseId":"1.0","artifactDigest":"sha256:${"f".repeat(64)}","protocolVersion":"2025-11-25","configSchema":{"type":"object","title":"${title}"},"endpoint":"http://127.0.0.1:1/mcp/","contractDigest":"${digest}","tools":${tools}}}`;
+  await page.goto("/plugins");
+  await page.getByLabel("选择安装文件", { exact: true }).setInputFiles({
+    name: "numeric.json", mimeType: "application/json", buffer: Buffer.from(file),
+  });
+  const preview = page.getByRole("region", { name: "待添加的服务" });
+  await expect(preview).toContainText(title);
+  await preview.getByRole("checkbox").check();
+  const receipt = page.waitForResponse(response =>
+    response.request().method() === "POST" && response.url() === `${apiBase}/plugins`,
+  );
+  await preview.getByRole("button", { name: "添加服务", exact: true }).click();
+  const response = await receipt;
+  expect(response.status(), await response.text()).toBe(200);
+  expect(await response.json()).toMatchObject({ enabled: false, release: { pluginId, contractDigest: digest } });
+  await expect(page.getByRole("button", { name: `启用 ${title}`, exact: true })).toBeVisible();
+});
 test("expert service forms and installation review preserve drafts across modes without writing credentials", async ({ page, request }, testInfo) => {
   const { model } = await seed(request);
   const resource = (await (await request.get(`${apiBase}/resources`)).json()).items.find((item: { resourceId: string }) => item.resourceId === model);

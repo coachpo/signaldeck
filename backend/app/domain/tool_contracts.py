@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 import hashlib
 import json
 import re
@@ -14,6 +13,7 @@ from pydantic import (
     ConfigDict,
     Field,
     SerializerFunctionWrapHandler,
+    ValidationInfo,
     field_validator,
     model_serializer,
     model_validator,
@@ -25,7 +25,12 @@ from app.domain.resources import (
     ToolResourceConfiguration,
     reject_credential_fields,
 )
-from app.domain.schema_contract import materialize_schema, validate_schema
+from app.domain.schema_contract import (
+    SNAPSHOT_CONTEXT,
+    materialize_schema,
+    storable_numbers,
+    validate_schema,
+)
 from app.schemas.common import CamelModel
 
 MCP_PROTOCOL_VERSION: Literal["2025-11-25"] = "2025-11-25"
@@ -100,9 +105,11 @@ class ToolDefinition(ToolContractModel):
 
     @field_validator("input_schema", "output_schema")
     @classmethod
-    def supported_schema(cls, value: dict[str, Any]) -> dict[str, Any]:
-        validate_schema(value)
-        return copy.deepcopy(value)
+    def supported_schema(cls, value: dict[str, Any], info: ValidationInfo) -> dict[str, Any]:
+        validate_schema(value, stored=info.context is SNAPSHOT_CONTEXT)
+        # A browser can send an expanded integer back in exponent notation.
+        # Verify the digest against the representation retained by JSONB.
+        return {key: storable_numbers(item) for key, item in value.items()}
 
     @model_validator(mode="after")
     def owned_identity(self) -> Self:
@@ -189,9 +196,14 @@ class PluginRelease(ToolContractModel):
             return value
         return cls.safe_endpoint(value) if value is not None else None
 
+    @classmethod
+    def from_snapshot(cls, descriptor: dict[str, Any]) -> Self:
+        """Resolve historical page links, not a release for registration or dispatch."""
+        return cls.model_validate(descriptor, context=SNAPSHOT_CONTEXT)
+
     @model_validator(mode="after")
-    def verified_contract(self) -> Self:
-        validate_schema(self.config_schema)
+    def verified_contract(self, info: ValidationInfo) -> Self:
+        validate_schema(self.config_schema, stored=info.context is SNAPSHOT_CONTEXT)
         if self.ui is not None and self.page_url is None:
             raise ValueError("Plugin UI requires a page URL")
         if any(tool.owner_plugin_id != self.plugin_id for tool in self.tools):

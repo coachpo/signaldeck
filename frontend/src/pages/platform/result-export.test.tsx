@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, expect, it, vi } from "vitest";
 import type { RunResult } from "@/lib/types/result";
+import { runFixture } from "./fixtures";
 import { ResultExport } from "./result-export";
 const result: RunResult = {
   runId: "one", title: "正文", status: "succeeded", contentStatus: "available", body: "# 确认正文", receipt: null,
@@ -53,6 +54,49 @@ it("reads selected artifacts only and blocks delivery until loaded, with retry",
   fireEvent.click(screen.getByRole("button", { name: "重试读取" }));
   await waitFor(() => expect(screen.getByRole("button", { name: "导出 Markdown" })).toBeEnabled());
   expect(fetch).toHaveBeenCalledTimes(2);
+});
+it.each(["before", "after"])("keeps a selected attachment when a new one arrives %s its read completes", async (order) => {
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+  let release!: () => void;
+  const fetch = vi.fn(async () => {
+    await new Promise<void>((resolve) => { release = resolve; });
+    return new Response('{"confirmed":"original content"}');
+  });
+  vi.stubGlobal("fetch", fetch);
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const reference = (digit: string) => ({ $artifact: { digest: `sha256:${digit.repeat(64)}`, sizeBytes: 100000, mediaType: "application/json" } });
+  const original = { kind: "artifact" as const, label: "步骤附件", evidenceId: "node-1", reference: reference("a") };
+  const added = { kind: "artifact" as const, label: "结果附件", reference: reference("b") };
+  const run = structuredClone(runFixture);
+  run.evidence[0].output = original.reference;
+  run.evidence[0].status = "succeeded";
+  const first = { ...result, runId: run.id, body: null, status: "running" as const, attachments: [original] };
+  const next = { ...first, status: "succeeded" as const, attachments: [added, original] };
+  const { rerender } = render(<QueryClientProvider client={client}><ResultExport result={first} run={run} /></QueryClientProvider>);
+  fireEvent.click(screen.getByText(/选择复制与导出的内容/));
+  fireEvent.click(screen.getByLabelText(/读取并选入附件：步骤附件/));
+  const copy = screen.getByRole("button", { name: "复制所选正文" });
+  expect(copy).toBeDisabled();
+  if (order === "after") {
+    release();
+    await waitFor(() => expect(copy).toBeEnabled());
+  }
+  rerender(<QueryClientProvider client={client}><ResultExport result={next} run={{ ...run, output: added.reference }} /></QueryClientProvider>);
+  if (order === "before") {
+    expect(copy).toBeDisabled();
+    release();
+    await waitFor(() => expect(copy).toBeEnabled());
+  }
+  expect(screen.getByLabelText(/读取并选入附件：结果附件/)).not.toBeChecked();
+  expect(screen.getByLabelText(/读取并选入附件：步骤附件/)).toBeChecked();
+  fireEvent.click(copy);
+  await screen.findByText("所选确认内容已复制。");
+  expect(fetch).toHaveBeenCalledOnce();
+  const text = writeText.mock.calls[0][0] as string;
+  expect(text).toContain('## 步骤附件\n\n```json\n{"confirmed":"original content"}');
+  expect(text).toContain("- 结果附件 · 附件");
+  expect(text).not.toContain("sha256:");
 });
 it("reports failed downloads and allows retry", async () => {
   Object.defineProperty(URL, "createObjectURL", { configurable: true, value: vi.fn().mockImplementation(() => { throw new Error("unavailable"); }) });

@@ -1,11 +1,9 @@
 import { useTaskDraftMutations } from "@/hooks/use-task-drafts";
 import type { TaskDraft, TaskDraftWrite } from "@/lib/types/task-drafts";
-import { useRef, useState } from "react";
-import { useUnsavedWork } from "@/hooks/use-unsaved-work";
+import { useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ApiRequestError } from "@/lib/api-client";
 import { randomUUID } from "@/lib/random-uuid";
-import { registerRetainedWork } from "@/lib/retained-work";
-import { useNavigate } from "react-router";
+import { UNSAFE_DataRouterContext, useLocation, useNavigate } from "react-router";
 import {
   useTaskMutations,
   useTaskPreparation,
@@ -19,44 +17,22 @@ import { RequestError } from "./feedback";
 import { TaskConnections } from "./task-connections";
 import { TaskBudgetControls } from "./budget-controls";
 import { TaskPreparation } from "./task-preparation";
+import {
+  acceptDraftSave, beginLaunch, draftForEditor, forgetDraft, observeDraft, pendingLaunch, rememberDraft,
+  type DraftRelease, type LaunchOutcome, type LocalDraft,
+} from "./task-draft-session";
 import { LaunchInputs } from "./launch-inputs";
 import {
   inputFieldLabel,
+  suggestedName,
 } from "./task-catalog";
 import type { AgentDefinition, ExecutionOptions, Json, JsonObject, WorkflowDefinition } from "@/lib/types/workflow-platform";
-import type {
-  Preparation,
-  ReuseInput,
-  TaskPreset,
-} from "@/lib/types/task-experience";
+import type { ReuseInput, TaskPreset } from "@/lib/types/task-experience";
 import { inputValueIssues } from "@/lib/platform-authoring/schema/input-values";
 
-const drafts = new Map<
-  string,
-  {
-    parameters: Json;
-    executionOptions?: ExecutionOptions;
-    hasParameters?: boolean;
-    launchId: string;
-    uncertain?: boolean;
-    prepared?: Preparation | null;
-    jsonText?: string | null;
-    serverId?: string;
-    serverRevision?: number;
-    name?: string;
-    changed?: boolean;
-  }
->();
-registerRetainedWork(() => [...drafts.values()].some((draft) => draft.changed || draft.uncertain));
-// A form is held under the key it was opened with ('new', preset or source run)
-// and, once its URL moves to ?draftId=, under the draft id; an unresolved launch
-// stays under the first so reopening that task keeps the lock. After the server
-// draft is saved, released, started or deleted, drop every key that holds it.
-function forgetDraft(serverId: string) {
-  for (const [key, entry] of drafts) if (entry.serverId === serverId) drafts.delete(key);
-}
 export function TaskForm({
   formKey,
+  onAccepted,
   packageKey,
   workflowKey,
   packageHash,
@@ -70,6 +46,7 @@ export function TaskForm({
   initialLaunchId,
 }: {
   formKey: string;
+  onAccepted: (runId: string) => void;
   packageKey: string;
   workflowKey: string;
   packageHash: string;
@@ -85,12 +62,33 @@ export function TaskForm({
   const descriptor = { title: workflow?.name || workflowKey, description: workflow?.description };
   const { expert } = useDisplayMode();
   const navigate = useNavigate();
+  const location = useLocation();
+  // Read live navigation at receipt time: lazy destinations keep the old
+  // form mounted. Declarative routers have only a committed location.
+  const router = useContext(UNSAFE_DataRouterContext)?.router;
+  const activePage = useRef<typeof location | null>(null);
+  useLayoutEffect(() => {
+    activePage.current = location;
+    return () => { activePage.current = null; };
+  }, [location]);
+  function ownsRedirect(recoveryPath?: string) {
+    if (!activePage.current) return false;
+    const pending = router?.state.navigation.location;
+    const page = pending ?? router?.state.location ?? activePage.current;
+    if (!pending && page.key === location.key) return true;
+    // The pending PUT can move this same submission to its recovery URL.
+    return recoveryPath === page.pathname + page.search && page.state?.taskFormKey === formKey;
+  }
   const mutations = useTaskMutations();
   const draftMutations = useTaskDraftMutations();
-  const draftKey = `${packageKey}/${workflowKey}/${packageHash}/${restored?.id ?? historical?.sourceRunId ?? preset?.id ?? "new"}`;
-  const [draft, setDraft] = useState(
+  // Draft ids are caller-defined and can match "new", a preset or a source run.
+  const source = restored ? `draft:${restored.id}`
+    : historical ? `run:${historical.sourceRunId}`
+    : preset ? `preset:${preset.id}` : "new";
+  const draftKey = `${packageKey}/${workflowKey}/${packageHash}/${source}`;
+  const [draft, setDraft] = useState<LocalDraft>(
     () =>
-      drafts.get(draftKey) ?? {
+      draftForEditor(draftKey, restored) ?? {
         parameters: initial,
         executionOptions: restored?.executionOptions ?? historical?.executionOptions ?? preset?.executionOptions,
         hasParameters: restored?.hasParameters ?? true,
@@ -98,36 +96,57 @@ export function TaskForm({
         serverId: restored?.id ?? randomUUID(),
         serverRevision: restored?.revision ?? 0,
         jsonText: restored?.jsonText ?? null,
+        name: restored?.pending ? restored.name : undefined,
         uncertain: restored?.pending ?? false,
         prepared: restored?.pending ? { packageKey, workflowKey, packageHash, ready: true, bindingToken: restored.bindingToken, requirements: [], issues: [], changedBindings: [], previousBindings: {}, effectiveSettings: {} } : null,
       },
   );
+  useLayoutEffect(() => observeDraft(draftKey, draft, setDraft), [draftKey, draft]);
   const [dirty, setDirty] = useState(draft.jsonText !== null && draft.jsonText !== undefined);
-  const [draftChanged, setDraftChanged] = useState(draft.changed ?? false);
+  const draftChanged = draft.changed ?? false;
   const [draftNotice, setDraftNotice] = useState("");
   const [error, setError] = useState<unknown>(null);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [name, setName] = useState(draft.name ?? restored?.name ?? preset?.name ?? "");
+  const savedName = name.trim() || suggestedName(descriptor.title, 160) || workflowKey;
+  const nameTooLong = [...savedName].length > 160;
   const [saved, setSaved] = useState(false);
-  const [uncertain, setUncertain] = useState(draft.uncertain ?? false);
+  const uncertain = draft.uncertain ?? false;
+  // Only the server can settle an already submitted command if input rules have changed.
+  const retryPending = uncertain && draft.hasParameters !== false;
   const [initialRevision] = useState(packageHash);
   const launchInFlight = useRef(false);
-  const [launchBusy, setLaunchBusy] = useState(false);
+  const [joining, setJoining] = useState(() => pendingLaunch(draft));
+  const [launchBusy, setLaunchBusy] = useState(!!joining);
+  useEffect(() => {
+    if (!joining) return;
+    let active = true;
+    void joining.then((outcome) => {
+      if (!active) return;
+      if ("runId" in outcome) {
+        onAccepted(outcome.runId);
+      } else {
+        setDraft(outcome.draft);
+        setError(outcome.error);
+        setLaunchBusy(false);
+        setJoining(undefined);
+      }
+    });
+    return () => { active = false; };
+  }, [joining, onAccepted]);
   const formBusy = uncertain || launchBusy || draftMutations.save.isPending || mutations.savePreset.isPending;
-  useUnsavedWork(draftChanged && !uncertain && !launchBusy);
   const parameters = draft.parameters;
   function change(value: Json) {
     const next = { ...draft, parameters: value, hasParameters: true, jsonText: null, uncertain: false, prepared: null, changed: true };
-    setDraftChanged(true);
     setDraft(next);
-    drafts.set(draftKey, next);
+    rememberDraft(draftKey, next);
     setSaved(false);
     setErrors({});
   }
   function changeBudget(executionOptions: ExecutionOptions) {
     const next = { ...draft, executionOptions, prepared: null, changed: true };
-    setDraft(next); drafts.set(draftKey, next);
-    setDraftChanged(true); setSaved(false);
+    setDraft(next); rememberDraft(draftKey, next);
+    setSaved(false);
   }
   const body = {
     packageKey,
@@ -139,10 +158,9 @@ export function TaskForm({
   };
   function changeName(value: string) {
     setName(value);
-    setDraftChanged(true);
     setDraft((current) => {
       const next = { ...current, name: value, changed: true };
-      drafts.set(draftKey, next);
+      rememberDraft(draftKey, next);
       return next;
     });
   }
@@ -171,8 +189,9 @@ export function TaskForm({
   }
   function draftPayload(pending = uncertain, token = draft.prepared?.bindingToken ?? null): TaskDraftWrite & { id: string } {
     return {
-      id: draft.serverId ?? randomUUID(), revision: draft.serverRevision ?? 0,
-      name: name.trim() || descriptor.title, packageKey, workflowKey, packageHash,
+      id: draft.serverId, revision: draft.serverRevision,
+      name: uncertain && draft.name !== undefined ? draft.name : savedName,
+      packageKey, workflowKey, packageHash,
       sourceRunId: restored?.sourceRunId ?? historical?.sourceRunId ?? null,
       hasParameters: draft.hasParameters ?? true, parameters,
       executionOptions: draft.executionOptions,
@@ -185,68 +204,115 @@ export function TaskForm({
       setError(null);
       const savedDraft = await draftMutations.save.mutateAsync({ ...draftPayload(), ...(asCopy ? { id: randomUUID(), revision: 0, launchId: randomUUID() } : {}) });
       const next = { ...draft, serverId: savedDraft.id, serverRevision: savedDraft.revision, launchId: savedDraft.launchId, name, changed: false };
-      setDraft(next); forgetDraft(draft.serverId!);
-      setDraftChanged(false); setDraftNotice("草稿已保存，可以关闭页面后继续填写。");
-      navigate(`/tasks/new?draftId=${encodeURIComponent(savedDraft.id)}`, { replace: true, state: { taskFormKey: formKey, taskFormContext: `${packageKey}/${workflowKey}` } });
+      if (!acceptDraftSave(draftKey, draft, next, setDraft)) return;
+      setDraftNotice("草稿已保存，可以关闭页面后继续填写。");
+      if (ownsRedirect()) {
+        navigate(`/tasks/new?draftId=${encodeURIComponent(savedDraft.id)}`, { replace: true, state: { taskFormKey: formKey, taskFormContext: `${packageKey}/${workflowKey}` } });
+      }
     } catch (e) { setError(e); }
   }
   async function deleteDraft() {
     try {
-      await draftMutations.remove.mutateAsync({ id: draft.serverId!, revision: draft.serverRevision! });
-      forgetDraft(draft.serverId!); navigate("/tasks");
+      await draftMutations.remove.mutateAsync({ id: draft.serverId, revision: draft.serverRevision });
+      forgetDraft(draft.serverId);
+      if (ownsRedirect()) navigate("/tasks");
     } catch (e) { setError(e); }
   }
+  async function releaseDraft(pending: LocalDraft, release: DraftRelease, settle: (result: LaunchOutcome) => void) {
+    // The POST was refused. Only this exact PUT is safe to repeat, including
+    // when the first release committed but its receipt never arrived.
+    const locked = { ...pending, release };
+    rememberDraft(draftKey, locked);
+    setDraft(locked);
+    setError(null);
+    let released: TaskDraft;
+    try {
+      released = await draftMutations.save.mutateAsync(release.request);
+      if (released.pending || released.id !== pending.serverId || released.launchId !== pending.launchId)
+        throw new Error("Missing draft release receipt");
+    } catch (error) {
+      settle({ draft: locked, error });
+      setError(error);
+      return;
+    }
+    const rejected = { ...pending, release: undefined, uncertain: false, prepared: null, serverRevision: released.revision };
+    forgetDraft(released.id);
+    settle({ draft: rejected, error: release.refusal });
+    setDraft(rejected);
+    setError(release.refusal);
+    if (activePage.current && !dirty) void preparation.refetch();
+  }
   async function launch() {
-    if (launchInFlight.current || !validate()) return;
+    if (launchInFlight.current || pendingLaunch(draft) || (!retryPending && !validate())) return;
     launchInFlight.current = true;
     setLaunchBusy(true);
     try {
+      if (draft.release) {
+        const settle = beginLaunch(draftKey, draft, setDraft);
+        if (settle) await releaseDraft(draft, draft.release, settle);
+        return;
+      }
       let checked = prepared;
       if (!checked) {
         const refreshed = await preparation.refetch();
+        if (!ownsRedirect()) return;
         checked = refreshed.data;
         // New binding changes need a visible review before they can be confirmed.
         if (checked?.changedBindings.length) return;
       }
       if (!checked?.ready || !checked.bindingToken) return;
+      const settle = beginLaunch(draftKey, draft, setDraft);
+      if (!settle) return;
+      const submission = draftPayload(true, checked.bindingToken);
+      // The preset can be renamed while the response is missing. Its name is
+      // part of the pending draft, even when the user never edited that field.
+      let pending = { ...draft, name: submission.name, uncertain: true, prepared: checked, changed: !uncertain || draftChanged };
       let receipt: TaskDraft | undefined;
       try {
         setError(null);
-        setUncertain(true);
-        // Commit the original identity before sending a request whose response may be lost.
-        const submitting = { ...draft, uncertain: true, prepared: checked };
-        setDraft(submitting); drafts.set(draftKey, submitting);
-        receipt = await draftMutations.save.mutateAsync(draftPayload(true, checked.bindingToken));
-        const submitted = { ...draft, uncertain: true, prepared: checked, serverId: receipt.id, serverRevision: receipt.revision };
-        setDraft(submitted);
-        drafts.set(draftKey, submitted);
+        // The lock starts before persistence. Only the draft receipt makes the
+        // input and launch identity recoverable after a refresh.
+        setDraft(pending); rememberDraft(draftKey, pending);
+        receipt = await draftMutations.save.mutateAsync(submission);
+        pending = { ...pending, changed: false, serverId: receipt.id, serverRevision: receipt.revision };
+        setDraft(pending);
+        rememberDraft(draftKey, pending);
         // A cached draft can predate this page instance. Keep the editor mounted
         // while changing its recovery URL so an in-flight command stays locked.
-        navigate(`/tasks/new?draftId=${encodeURIComponent(receipt.id)}`, { replace: true, state: { taskFormKey: formKey, taskFormContext: `${packageKey}/${workflowKey}` } });
+        const recoveryPath = `/tasks/new?draftId=${encodeURIComponent(receipt.id)}`;
+        if (ownsRedirect()) {
+          navigate(recoveryPath, { replace: true, state: { taskFormKey: formKey, taskFormContext: `${packageKey}/${workflowKey}` } });
+        }
         const run = await mutations.launch.mutateAsync({
           ...body,
           launchId: draft.launchId,
           bindingToken: checked.bindingToken,
         });
+        if (!run?.id) throw new Error("Missing launch receipt");
         forgetDraft(receipt.id);
-        navigate(`/runs/${encodeURIComponent(run.id)}`);
+        settle({ runId: run.id });
+        if (ownsRedirect(recoveryPath)) navigate(`/runs/${encodeURIComponent(run.id)}`);
         void draftMutations.remove.mutateAsync({ id: receipt.id, revision: receipt.revision }).catch(() => undefined);
       } catch (e) {
-        if (e instanceof ApiRequestError && e.status >= 400 && e.status < 500) {
-          const rejected = { ...draft, uncertain: false, prepared: null, serverRevision: receipt?.revision ?? draft.serverRevision };
+        // A retry PUT can be refused while the original POST remains unresolved.
+        // Only a launch refusal (or an initial save refusal) unlocks the input.
+        const checkingEarlierLaunch = !receipt && uncertain && !draftChanged;
+        if (!checkingEarlierLaunch && e instanceof ApiRequestError && e.status >= 400 && e.status < 500) {
           if (receipt) {
-            try {
-              const released = await draftMutations.save.mutateAsync({ ...draftPayload(false), revision: receipt.revision });
-              rejected.serverRevision = released.revision;
-            } catch { setError(e); return; }
+            await releaseDraft(pending, {
+              request: { ...submission, pending: false, bindingToken: null, revision: receipt.revision },
+              refusal: e,
+            }, settle);
+            return;
           }
-          setUncertain(false);
+          const rejected = { ...draft, uncertain: false, prepared: null, changed: draftChanged };
+          settle({ draft: rejected, error: e });
           setDraft(rejected);
-          forgetDraft(draft.serverId!);
+          forgetDraft(draft.serverId);
           // Without a receipt this attempt saved nothing, so the input lives only here.
-          if (!receipt) drafts.set(draftKey, rejected);
-          void preparation.refetch();
-        }
+          rememberDraft(draftKey, rejected);
+          if (activePage.current && !dirty) void preparation.refetch();
+        } else settle({ draft: pending, error: e });
         setError(e);
       }
     } finally {
@@ -259,7 +325,7 @@ export function TaskForm({
     try {
       await mutations.savePreset.mutateAsync({
         ...(update && preset ? { id: preset.id } : {}),
-        name: name.trim() || descriptor?.title || workflowKey,
+        name: savedName,
         packageKey,
         workflowKey,
         packageHash,
@@ -322,8 +388,7 @@ export function TaskForm({
               onDirtyChange={setDirty}
               initialJsonText={draft.jsonText ?? null}
               onJsonTextChange={(jsonText) => {
-                setDraft(current => { const next = { ...current, jsonText, changed: true }; drafts.set(draftKey, next); return next; });
-                setDraftChanged(true);
+                setDraft(current => { const next = { ...current, jsonText, changed: true }; rememberDraft(draftKey, next); return next; });
               }}
             />
           </div>
@@ -356,11 +421,14 @@ export function TaskForm({
           )}
           {(!prepared || prepared.ready) && (
             <Button
-              disabled={dirty || launchBusy || draftMutations.save.isPending || mutations.launch.isPending || (!uncertain && (preparation.isFetching || !!prepared && prepared.packageHash !== packageHash))}
+              disabled={
+                launchBusy || draftMutations.save.isPending || mutations.launch.isPending ||
+                (!retryPending && (dirty || nameTooLong || preparation.isFetching || !!prepared && prepared.packageHash !== packageHash))
+              }
               onClick={() => void launch()}
             >
               {launchBusy || mutations.launch.isPending
-                ? draftMutations.save.isPending ? "正在保存启动请求…" : "正在提交…"
+                ? draft.release ? "正在解除草稿锁定…" : draftMutations.save.isPending ? "正在保存启动请求…" : "正在提交…"
                 : uncertain
                   ? "使用同一请求重试"
                   : prepared?.changedBindings.length
@@ -390,22 +458,27 @@ export function TaskForm({
         </div>
         {uncertain && (
           <p role="status" className="text-sm">
-            任务可能已经开始。请使用上方重试按钮确认进度；不会重复创建任务，确认前已锁定输入。
+            {draft.release
+              ? "启动请求已被拒绝。请使用上方重试按钮确认解除草稿锁定，不会再次启动任务。"
+              : draftChanged
+                ? "尚未确认启动请求已保存。请勿刷新或关闭页面；保存失败时请使用同一请求重试。"
+                : "任务可能已经开始。请使用上方重试按钮确认进度；不会重复创建任务，确认前已锁定输入。"}
           </p>
         )}
         <section className="flex flex-col gap-3" aria-label="任务草稿">
           <TextField label="草稿名称" disabled={formBusy} value={name} onChange={changeName} />
+          {nameTooLong && <p role="alert" className="text-sm text-destructive">草稿和配置名称最多 160 个字符，请缩短后再保存或开始。</p>}
           <div className="flex flex-wrap gap-2">
-            <Button variant="outline" disabled={formBusy} onClick={() => void persistDraft()}>{draftMutations.save.isPending && !launchBusy ? "正在保存草稿…" : "保存草稿"}</Button>
+            <Button variant="outline" disabled={formBusy || nameTooLong} onClick={() => void persistDraft()}>{draftMutations.save.isPending && !launchBusy ? "正在保存草稿…" : "保存草稿"}</Button>
             {!!draft.serverRevision && <Button variant="ghost" disabled={uncertain || draftMutations.remove.isPending} onClick={() => void deleteDraft()}>删除草稿</Button>}
             {error instanceof ApiRequestError && error.code === "draft_conflict" && <>
-              <Button variant="outline" disabled={formBusy} onClick={() => void persistDraft(true)}>另存为新草稿</Button>
+              <Button variant="outline" disabled={formBusy || nameTooLong} onClick={() => void persistDraft(true)}>另存为新草稿</Button>
               <Button variant="outline" onClick={() => window.location.reload()}>恢复已保存草稿（舍弃本页修改）</Button>
             </>}
           </div>
           <p className="text-sm text-muted-foreground">保存草稿后，可在任务首页继续填写。保存不会启动任务；服务密钥请填写在连接设置中。</p>
-          {draftChanged && <p role="status">有尚未保存的修改。刷新或关闭页面前，请先保存草稿。</p>}
-          {draftNotice && <p role="status">{draftNotice}</p>}
+          {draftChanged && !uncertain && <p role="status">有尚未保存的修改。刷新或关闭页面前，请先保存草稿。</p>}
+          {draftNotice && !draftChanged && !uncertain && <p role="status">{draftNotice}</p>}
         </section>
         <details>
           <summary className="cursor-pointer text-sm font-medium">
@@ -416,7 +489,7 @@ export function TaskForm({
             <div className="flex flex-wrap gap-2">
               <Button
                 variant="outline"
-                disabled={mutations.savePreset.isPending || dirty || uncertain}
+                disabled={formBusy || dirty || nameTooLong}
                 onClick={() => void save(false)}
               >
                 保存为新配置
@@ -424,13 +497,13 @@ export function TaskForm({
               {preset && (
                 <Button
                   variant="outline"
-                  disabled={mutations.savePreset.isPending || dirty || uncertain}
+                  disabled={formBusy || dirty || nameTooLong}
                   onClick={() => void save(true)}
                 >
                   更新此配置
                 </Button>
               )}
-              <Button variant="ghost" disabled={uncertain} onClick={() => void save(false, true)}>
+              <Button variant="ghost" disabled={formBusy || nameTooLong} onClick={() => void save(false, true)}>
                 仅收藏任务，不保存输入
               </Button>
             </div>

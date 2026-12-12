@@ -12,6 +12,8 @@ import { objectValue } from "./result-context";
 import { projectedArtifactValues, type ArtifactPresentation } from "./result-artifact-presentation";
 export function ResultValue({ value, schema }: { value: Json; schema?: JsonObject }) {
   if (value === null) return <span>null</span>;
+  if (value === "") return <span>空文本</span>;
+  if (Array.isArray(value) && !value.length) return <span>空列表</span>;
   if (Array.isArray(value))
     return (
       <ul className="flex flex-col gap-2">
@@ -39,8 +41,9 @@ export function ResultValue({ value, schema }: { value: Json; schema?: JsonObjec
         {String(value)}
       </span>
     );
-  const artifact = findArtifacts(value).find(({ path }) => path === "$" || path === "$.$artifact");
-  if (artifact) return <ul><ResultAttachmentView attachment={{ kind: "artifact", label: "结果附件", reference: value }} /></ul>;
+  if (!Object.keys(value).length) return <span>空字段组</span>;
+  if (Object.hasOwn(value, "$artifact") && findArtifacts(value).some(({ path }) => path === "$.$artifact"))
+    return <ul><ResultAttachmentView attachment={{ kind: "artifact", label: "结果附件", reference: value }} /></ul>;
   return (
     <dl className="flex flex-col gap-2">
       {Object.entries(value).map(([key, child]) => (

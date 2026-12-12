@@ -53,7 +53,7 @@ describe("confirmed content selection", () => {
     expect(partial).toContain("未纳入本文件的内容");
     expect(partial).toContain("保存在附件中的内容");
     expect(partial).not.toContain("sha256:");
-    const full = exportMarkdown(input, options, { "artifact:0:0": '"# literal JSON"' });
+    const full = exportMarkdown(input, options, { [options[1].id]: '"# literal JSON"' });
     expect(full).toContain('```json\n"# literal JSON"\n```');
   });
   it("exports a large confirmed JSON value with many code delimiters without argument overflow", () => {

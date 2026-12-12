@@ -1,13 +1,19 @@
-import { useEffect, useState } from "react";
-import { useUnsavedWork } from "@/hooks/use-unsaved-work";
-import { scheduleDrafts, scheduleTriggerDrafts, scheduleConfigKey, forgetSchedule, isScheduleNotFound } from "./schedule-drafts";
-import { Link, useNavigate, useParams, useLocation } from "react-router";
+import { useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  confirmScheduleCreation, useConfirmedScheduleCreation, scheduleCreationDrafts, scheduleCreationKey,
+  scheduleDrafts, scheduleConfigKey, sameScheduleInputs, rebaseScheduleDraft, forgetSchedule,
+  isScheduleNotFound, useScheduleSaveNotice,
+} from "./schedule-drafts";
+import { useScheduleTrigger } from "./use-schedule-trigger";
+import { Link, UNSAFE_DataRouterContext, useNavigate, useParams, useLocation } from "react-router";
 import { ApiRequestError } from "@/lib/api-client";
 import { randomUUID } from "@/lib/random-uuid";
+import { editorPath } from "@/lib/editor-path";
 import { Button } from "@/components/ui/button";
 import { useDisplayMode } from "@/hooks/use-display-mode";
 import {
   availableTasks,
+  suggestedName,
   taskDefaults,
   taskConstraintErrors,
 } from "./task-catalog";
@@ -24,6 +30,7 @@ import {
 } from "@/components/shared/form-field";
 import {
   usePlatformSchedule,
+  useScheduleSaving,
   usePackages,
   usePlatformMutations,
 } from "@/hooks/use-workflow-platform";
@@ -34,33 +41,31 @@ import type {
   Schedule,
   ScheduleConfig,
 } from "@/lib/types/workflow-platform";
-import { ScheduleFireHistory } from "./schedule-fire-history";
+import { ArchivedSchedule, ScheduleFireHistory, TriggerNotice } from "./schedule-fire-history";
 import { RequestError } from "./feedback";
 import { ResourceStatusBadge } from "@/components/shared/resource-status-strip";
 import { ConfirmDeleteDialog } from "@/components/shared/confirm-delete-dialog";
 export function SchedulePage() {
   const { scheduleId } = useParams();
+  const inherited = (useLocation().state as { scheduleInput?: ScheduleInput } | null)?.scheduleInput;
   const query = usePlatformSchedule(scheduleId);
+  const confirmedId = query.isSuccess && query.data?.id === scheduleId ? scheduleId : undefined;
+  useEffect(() => {
+    if (confirmedId) confirmScheduleCreation(confirmedId);
+  }, [confirmedId]);
   if (scheduleId && query.isPending)
     return <InventoryStatePanel title="正在读取安排…" />;
+  if (scheduleId && !query.data && isScheduleNotFound(query.error))
+    return <ArchivedSchedule key={scheduleId} scheduleId={scheduleId} reload={query.refetch} />;
   if (scheduleId && !query.data)
     return (
       <RequestError error={query.error} retry={() => void query.refetch()} />
     );
-  return <ScheduleEditor key={scheduleId ?? "new"} schedule={query.data} deleted={isScheduleNotFound(query.error)} reload={query.refetch} />;
-}
-function DeletedSchedule({ runUncertain }: { runUncertain: boolean }) {
-  return (
-    <InventoryStatePanel
-      title="安排已删除"
-      description={runUncertain && (
-        <>
-          执行请求尚未确认，任务可能已经开始。请<Link className="underline" to="/runs?origin=schedule">查看结果</Link>核对，避免重复执行。
-        </>
-      )}
-      action={<Button asChild variant="outline"><Link to="/scheduled-tasks">返回自动执行</Link></Button>}
-    />
-  );
+  // Browser history can jump directly between new schedules from different
+  // tasks. The mounted editor must use the same identity as its retained draft.
+  const draftKey = scheduleId ?? scheduleCreationKey(inherited);
+  return <ScheduleEditor key={scheduleId ? `saved:${draftKey}` : `new:${draftKey}`}
+    query={query} draftKey={draftKey} inherited={inherited} />;
 }
 export interface ScheduleInput {
   packageKey: string;
@@ -69,58 +74,95 @@ export interface ScheduleInput {
   executionOptions?: ExecutionOptions;
   name?: string;
 }
-function ScheduleEditor({ schedule, deleted, reload }: { schedule?: Schedule; deleted: boolean; reload: () => Promise<{ data?: Schedule }> }) {
+function ScheduleEditor({ query, draftKey, inherited }: {
+  query: ReturnType<typeof usePlatformSchedule>;
+  draftKey: string;
+  inherited?: ScheduleInput;
+}) {
+  const { data: latest, refetch: reload } = query;
+  const deleted = isScheduleNotFound(query.error);
   const { timeZone } = useDisplayMode();
   const location = useLocation();
-  const inherited = (location.state as { scheduleInput?: ScheduleInput } | null)
-    ?.scheduleInput;
   const packages = usePackages();
   const mutations = usePlatformMutations();
+  const saving = useScheduleSaving(latest?.id) || mutations.saveSchedule.isPending;
+  const read = latest && query.pendingRead(latest.id);
+  const checking = !!read;
   const navigate = useNavigate();
-  const draftKey = schedule?.id ?? `new:${JSON.stringify(inherited ?? null)}`;
-  const restored = scheduleDrafts.get(draftKey);
-  const [draft, setDraft] = useState<ScheduleConfig>(
-    restored?.value ?? schedule ?? {
-      creationId: randomUUID(),
-      name:
-        inherited?.name ??
-        (inherited ? "任务自动执行" : ""),
-      packageKey: inherited?.packageKey ?? "",
-      workflowKey: inherited?.workflowKey ?? "",
-      parameters: inherited?.parameters ?? null,
-      executionOptions: inherited?.executionOptions,
-      cron: "0 9 * * *",
-      timeZone,
-      overlapPolicy: "skip",
-      catchupWindowSeconds: 60,
-      paused: false,
-    },
-  );
+  // A lazy destination keeps this page mounted until its module loads.
+  // Only the initiating page may redirect, never an editor already being left.
+  const router = useContext(UNSAFE_DataRouterContext)?.router;
+  const activePage = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    activePage.current = location.key;
+    return () => { activePage.current = null; };
+  }, [location.key]);
+  function redirectIfCurrent(path: string) {
+    if (activePage.current !== location.key) return;
+    if (router && (router.state.navigation.state !== "idle" || router.state.location.key !== location.key)) return;
+    void navigate(path);
+  }
+  const drafts = latest ? scheduleDrafts : scheduleCreationDrafts;
+  const restored = drafts.get(draftKey);
+  const newDraft = (): ScheduleConfig => ({
+    creationId: randomUUID(),
+    name: inherited ? suggestedName(inherited.name ?? "", 200) || "任务自动执行" : "",
+    packageKey: inherited?.packageKey ?? "",
+    workflowKey: inherited?.workflowKey ?? "",
+    parameters: inherited?.parameters ?? null,
+    executionOptions: inherited?.executionOptions,
+    cron: "0 9 * * *",
+    timeZone,
+    overlapPolicy: "skip",
+    catchupWindowSeconds: 60,
+    paused: false,
+  });
+  const [draft, setDraft] = useState<ScheduleConfig>(() => restored?.value ?? latest ?? newDraft());
   const [creationUncertain, setCreationUncertain] = useState(restored?.creationUncertain ?? false);
-  const [savedValue, setSavedValue] = useState(restored?.savedValue ?? scheduleConfigKey(draft));
+  const [baseline, setBaseline] = useState<ScheduleConfig | Schedule>(restored?.saved ?? latest ?? draft);
+  const previous = "revision" in baseline ? baseline : undefined;
+  const schedule = latest && previous && previous.revision > latest.revision ? previous : latest;
+  // PATCH sends the full definition, including a calendar repaired in another
+  // window while confirmation was pending. Never rebase onto an older cache entry.
+  if (latest && (!previous || latest.revision > previous.revision)) {
+    setDraft(rebaseScheduleDraft(draft, baseline, latest));
+    setBaseline(latest);
+  }
   const [validationMessage, setValidationMessage] = useState("");
-  const [savedNotice, setSavedNotice] = useState("");
-  const [parametersDirty, setParametersDirty] = useState(false);
+  const [savedNotice, setSavedNotice] = useScheduleSaveNotice(schedule);
+  const [parametersInvalid, setParametersInvalid] = useState(false);
   const [error, setError] = useState<unknown>(null);
-  const [acceptedTrigger, setAcceptedTrigger] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
-  const [triggerId, setTriggerId] = useState(() => restored?.triggerId ?? scheduleTriggerDrafts.get(schedule?.id ?? "") ?? randomUUID());
-  const [triggerUncertain, setTriggerUncertain] = useState(restored?.triggerUncertain ?? scheduleTriggerDrafts.has(schedule?.id ?? ""));
-  const changed = scheduleConfigKey(draft) !== savedValue;
+  const confirmed = useConfirmedScheduleCreation(draft);
+  function resetCreation() {
+    const fresh = newDraft();
+    setDraft(fresh);
+    setBaseline(fresh);
+    setCreationUncertain(false);
+    setError(null);
+    setSavedNotice("上一次创建的安排已确认。现在可以填写新安排。");
+  }
+  if (!latest && creationUncertain && confirmed && !saving) resetCreation();
+  const changed = scheduleConfigKey(draft) !== scheduleConfigKey(baseline);
+  const nameTooLong = [...draft.name].length > 200;
   const deletionRequested = deleted || !!schedule?.desiredDeleted;
-  // A deleted schedule can no longer be saved, so edits left on the page are discarded.
-  const edited = !deletionRequested && (changed || parametersDirty);
-  const unsaved = !deletionRequested && (changed || parametersDirty || creationUncertain || triggerUncertain);
-  useUnsavedWork(unsaved);
+  const { trigger, triggerUncertain, acceptedTrigger, dismissReceipt } = useScheduleTrigger(
+    schedule?.id ?? "", deletionRequested, read?.triggerId, mutations.triggerSchedule,
+  );
+  const controlsLocked = creationUncertain || triggerUncertain || deletionRequested || saving || checking;
+  const edited = !deletionRequested && changed;
+  const unsaved = !deletionRequested && (changed || creationUncertain);
   useEffect(() => {
-    if (deletionRequested) forgetSchedule(draftKey);
-    else if (unsaved) scheduleDrafts.set(draftKey, { value: draft, savedValue, creationUncertain, triggerId, triggerUncertain });
-    else scheduleDrafts.delete(draftKey);
-  }, [draftKey, draft, savedValue, creationUncertain, triggerId, triggerUncertain, unsaved, deletionRequested]);
-  // Keep the warning in this view even though there is no longer a request to retry.
-  if (deleted) return <DeletedSchedule runUncertain={triggerUncertain} />;
+    if (unsaved) drafts.set(draftKey, { value: draft, saved: baseline, creationUncertain });
+    else drafts.delete(draftKey);
+  }, [drafts, draftKey, draft, baseline, creationUncertain, unsaved]);
+  if (deleted && schedule)
+    return <ArchivedSchedule scheduleId={schedule.id} previouslyLoaded runUncertain={triggerUncertain} />;
   const pkg = packages.data?.items.find((p) => p.key === draft.packageKey);
   const workflow = pkg?.definition.workflows[draft.workflowKey];
+  // An old input may no longer fit the task. This must not block a timing-only
+  // change or confirmation of a creation already stored under the original identity.
+  const checkInputs = !creationUncertain && (!schedule || !sameScheduleInputs(schedule, draft));
   const set = <K extends keyof ScheduleConfig>(
     key: K,
     value: ScheduleConfig[K],
@@ -128,30 +170,31 @@ function ScheduleEditor({ schedule, deleted, reload }: { schedule?: Schedule; de
   async function save() {
     try {
       setValidationMessage("");
-      if (parametersDirty) { setValidationMessage("请先完成业务信息，再保存安排。"); return; }
       if (draft.catchupWindowSeconds < 10 || !Number.isInteger(draft.catchupWindowSeconds)) { setValidationMessage("补做期限至少为 10 秒，请调整后保存。"); return; }
-      const value = draft.parameters;
-      const businessErrors =
-        workflow
-          ? taskConstraintErrors(workflow.inputSchema, value)
-          : {};
-      if (Object.keys(businessErrors).length) { setValidationMessage(Object.values(businessErrors).join("；")); return; }
-      const issues = workflow
-        ? validateLaunchValueForSchema(workflow.inputSchema, value)
-        : [];
-      if (issues.length) { setValidationMessage("请检查业务信息中标出的内容，补齐或修正后再保存。"); return; }
-      if (!schedule) setCreationUncertain(true);
-      const saved = await mutations.saveSchedule.mutateAsync({
-        ...draft,
-        parameters: value,
-      });
+      if (checkInputs && workflow) {
+        const businessErrors = taskConstraintErrors(workflow.inputSchema, draft.parameters);
+        if (Object.keys(businessErrors).length) { setValidationMessage(Object.values(businessErrors).join("；")); return; }
+        const issues = validateLaunchValueForSchema(workflow.inputSchema, draft.parameters);
+        if (issues.length) { setValidationMessage("请检查业务信息中标出的内容，补齐或修正后再保存。"); return; }
+      }
+      dismissReceipt();
+      setSavedNotice("");
       setError(null);
-      setCreationUncertain(false);
-      setDraft(saved);
-      setSavedValue(scheduleConfigKey(saved));
-      setSavedNotice("安排已保存，请查看下方状态确认何时生效。");
-      scheduleDrafts.delete(draftKey);
-      navigate(`/scheduled-tasks/${encodeURIComponent(saved.id)}`);
+      if (!schedule) setCreationUncertain(true);
+      const saved = await mutations.saveSchedule.mutateAsync(draft);
+      if (!schedule) {
+        // Even when navigation is delayed, never install a PATCH identity in
+        // the creation editor. Only the matching POST can retire this draft.
+        if (saved.id !== draft.creationId) throw new Error("Missing schedule creation receipt");
+        confirmScheduleCreation(saved.id);
+        resetCreation();
+      } else {
+        setDraft(saved);
+        setBaseline(saved);
+        setSavedNotice("安排已保存，请查看下方状态确认何时生效。", saved);
+        if (drafts.get(draftKey)?.value === draft) drafts.delete(draftKey);
+      }
+      redirectIfCurrent(editorPath("/scheduled-tasks", saved.id));
     } catch (e) {
       if (
         e instanceof ApiRequestError &&
@@ -159,35 +202,6 @@ function ScheduleEditor({ schedule, deleted, reload }: { schedule?: Schedule; de
         e.code !== "schedule_invalid"
       )
         setCreationUncertain(false);
-      setError(e);
-      // A failed update can still be stored, and the server keeps applying it.
-      const stored = schedule && (await reload()).data;
-      if (stored && scheduleConfigKey(stored) === scheduleConfigKey(draft))
-        setSavedValue(scheduleConfigKey(stored));
-    }
-  }
-  async function trigger() {
-    const sentBefore = triggerUncertain;
-    scheduleTriggerDrafts.set(schedule!.id, triggerId);
-    setTriggerUncertain(true);
-    try {
-      const accepted = await mutations.triggerSchedule.mutateAsync({
-        id: schedule!.id,
-        triggerId,
-      });
-      if (accepted.status !== "accepted")
-        throw new Error("尚未确认执行请求，请使用同一请求重试。");
-      setError(null);
-      setAcceptedTrigger(true);
-      setTriggerUncertain(false);
-      scheduleTriggerDrafts.delete(schedule!.id);
-      setTriggerId(randomUUID());
-    } catch (e) {
-      // A deleted schedule refuses every request, so a 404 shows only that a first attempt was never recorded.
-      if (e instanceof ApiRequestError && ([400, 422].includes(e.status) || (e.status === 404 && !sentBefore))) {
-        setTriggerUncertain(false);
-        scheduleTriggerDrafts.delete(schedule!.id);
-      }
       setError(e);
     }
   }
@@ -205,12 +219,13 @@ function ScheduleEditor({ schedule, deleted, reload }: { schedule?: Schedule; de
             <div className="flex flex-wrap gap-2">
               <Button
                 disabled={
-                  parametersDirty ||
+                  (checkInputs && (!workflow || parametersInvalid)) ||
                   triggerUncertain ||
                   schedule?.desiredDeleted ||
                   !draft.name ||
-                  (!schedule && !workflow) ||
-                  mutations.saveSchedule.isPending
+                  nameTooLong ||
+                  checking ||
+                  saving
                 }
                 onClick={() => void save()}
               >
@@ -220,12 +235,15 @@ function ScheduleEditor({ schedule, deleted, reload }: { schedule?: Schedule; de
                 <Button
                   variant="outline"
                   disabled={
-                    !workflow ||
-                    changed || parametersDirty ||
+                    (!triggerUncertain && (checking || !workflow || changed || parametersInvalid)) ||
                     schedule.desiredDeleted ||
+                    saving ||
                     mutations.triggerSchedule.isPending
                   }
-                  onClick={() => void trigger()}
+                  onClick={() => {
+                    setSavedNotice("");
+                    void trigger().then(() => setError(null)).catch(setError);
+                  }}
                 >
                   {triggerUncertain && !schedule.desiredDeleted ? "确认执行请求" : "立即执行"}
                 </Button>
@@ -236,24 +254,17 @@ function ScheduleEditor({ schedule, deleted, reload }: { schedule?: Schedule; de
       }
     >
       <FieldGroup>
-        <RequestError error={error || packages.error} />
+        {query.isRefetchError
+          ? <RequestError error={query.error} retry={() => void reload()} />
+          : <RequestError error={error || packages.error} />}
         {validationMessage && !schedule?.desiredDeleted && <p role="alert" className="text-sm text-destructive">{validationMessage}</p>}
         {edited && <p role="status" className="text-sm">有尚未保存的修改。保存后才会用于自动执行；返回本页可继续编辑，刷新或关闭前请先保存。</p>}
         {schedule && edited && <p className="text-sm">立即执行使用已保存的安排，请先保存本次修改。</p>}
         {savedNotice && !changed && <p role="status" className="text-sm">{savedNotice}</p>}
-        {triggerUncertain && (
-          <p role="alert">
-            执行请求尚未确认，任务可能已经开始。
-            {schedule?.desiredDeleted ? (
-              <>
-                请<Link className="underline" to="/runs?origin=schedule">查看结果</Link>核对，避免重复执行。
-              </>
-            ) : (
-              "请点击“确认执行请求”核对，避免重复执行。"
-            )}
-          </p>
-        )}
-        {schedule && (
+        {triggerUncertain && schedule && <TriggerNotice schedule={schedule} />}
+        {checking ? (
+          <p role="status" className="text-sm">尚未读到最新设置，暂时不能修改安排。</p>
+        ) : schedule && (
           <InventoryStatePanel
             title={
               <ResourceStatusBadge
@@ -291,7 +302,7 @@ function ScheduleEditor({ schedule, deleted, reload }: { schedule?: Schedule; de
             }
           />
         )}
-        {schedule && !workflow && !schedule.desiredDeleted && (
+        {schedule && !workflow && !schedule.desiredDeleted && !triggerUncertain && (
           <InventoryStatePanel
             tone="warning"
             title="此任务已不可用"
@@ -303,20 +314,21 @@ function ScheduleEditor({ schedule, deleted, reload }: { schedule?: Schedule; de
             尚未确认新安排是否已生效。请使用原设置再次保存，或
             <Link
               className="underline"
-              to={`/scheduled-tasks/${draft.creationId}`}
+              to={editorPath("/scheduled-tasks", draft.creationId!)}
             >
               查看此安排的状态
             </Link>
             ；系统会沿用同一请求，避免创建重复安排。
           </p>
         )}
-        <fieldset disabled={creationUncertain || triggerUncertain || schedule?.desiredDeleted} className="min-w-0">
+        <fieldset disabled={controlsLocked} className="min-w-0">
           <FieldGroup>
             <TextField
               label="安排名称"
               value={draft.name}
               onChange={(v) => set("name", v)}
             />
+            {nameTooLong && <p role="alert" className="text-sm text-destructive">安排名称最多 200 个字符，请缩短后再保存。</p>}
             {!schedule && !inherited && (
               <ChoiceField
                 label="选择任务"
@@ -341,11 +353,11 @@ function ScheduleEditor({ schedule, deleted, reload }: { schedule?: Schedule; de
                       ...current,
                       packageKey: task.packageKey,
                       workflowKey: task.workflowKey,
-                      name: current.name || `${task.title} · 自动执行`,
+                      name: current.name || suggestedName(`${task.title} · 自动执行`, 200),
                       parameters: taskDefaults(task.workflow.inputSchema),
                       executionOptions: {},
                     }));
-                    setParametersDirty(false);
+                    setParametersInvalid(false);
                   }
                 }}
               />
@@ -360,17 +372,19 @@ function ScheduleEditor({ schedule, deleted, reload }: { schedule?: Schedule; de
                     inputHints={workflow.presentation?.inputHints}
                     value={draft.parameters}
                     onChange={(value) => set("parameters", value)}
-                    onDirtyChange={setParametersDirty}
+                    onDirtyChange={setParametersInvalid}
                   />
                 </div>
-                {parametersDirty && !schedule?.desiredDeleted && (
+                {parametersInvalid && !schedule?.desiredDeleted && !creationUncertain && !triggerUncertain && (
                   <p role="alert">
-                    业务信息尚未填写完成，请检查后保存安排。
+                    {checkInputs
+                      ? "业务信息尚未填写完成，请检查后保存安排。"
+                      : "业务信息尚未填写完成。仍可修改名称、时间或暂停安排，执行前请核对业务信息。"}
                   </p>
                 )}
               </>
             )}
-            {workflow && pkg && <TaskBudgetControls agents={pkg.definition.agents} workflow={workflow} value={draft.executionOptions} onChange={(value) => set("executionOptions", value)} disabled={creationUncertain || triggerUncertain || mutations.saveSchedule.isPending} />}
+            {workflow && pkg && <TaskBudgetControls agents={pkg.definition.agents} workflow={workflow} value={draft.executionOptions} onChange={(value) => set("executionOptions", value)} disabled={controlsLocked} />}
             <ScheduleTiming draft={draft} onChange={setDraft} />
             <p className="text-sm">
               上一次尚未结束时：{" "}
@@ -438,15 +452,17 @@ function ScheduleEditor({ schedule, deleted, reload }: { schedule?: Schedule; de
               title="删除这个安排？"
               description="停止未来执行，已有结果及其安排来源会保留。"
               isPending={mutations.deleteSchedule.isPending}
-              onConfirm={() =>
-                mutations.deleteSchedule
+              onConfirm={() => {
+                dismissReceipt();
+                setSavedNotice("");
+                return mutations.deleteSchedule
                   .mutateAsync(schedule.id)
                   .then(() => {
                     forgetSchedule(schedule.id);
-                    navigate("/scheduled-tasks");
+                    redirectIfCurrent("/scheduled-tasks");
                   })
-                  .catch(setError)
-              }
+                  .catch(setError);
+              }}
             />
           </>
         )}

@@ -3,12 +3,38 @@
 from datetime import datetime
 from typing import Literal
 
-from sqlalchemy import String, case, cast, func, or_, select
+from sqlalchemy import ColumnElement, String, case, cast, func, literal, literal_column, or_, select
+from sqlalchemy.dialects.postgresql import JSONPATH
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.application.effect_projection import unknown_evidence
 from app.infrastructure.platform_models import EvidenceRow, RunRow
 from app.infrastructure.result_metadata_store import ResultMetadataRow
+
+
+def _part_contains(path: str, term: str) -> ColumnElement[bool]:
+    # Extract the actual scalar text, not the escaping or punctuation of serialized JSON.
+    part = func.jsonb_path_query(RunRow.output, cast(path, JSONPATH)).column_valued("output_part")
+    value = part.op("#>>", return_type=String())(literal_column("'{}'"))
+    return select(1).where(func.coalesce(value, "null").contains(term, autoescape=True)).exists()
+
+
+def _output_contains(term: str) -> ColumnElement[bool]:
+    kind = func.jsonb_typeof(RunRow.output)
+    return case(
+        # A successful run can have a literal null result. The same empty
+        # column on an unfinished or failed run does not represent an output.
+        (
+            kind.is_(None) | (kind == "null"),
+            (RunRow.status == "succeeded") & literal("null").contains(term, autoescape=True),
+        ),
+        # The JSONB ? operator also matches an array element or string.
+        ((kind == "object") & RunRow.output.has_key("$artifact"), False),
+        else_=or_(
+            _part_contains('strict $.** ? (@.type() != "object" && @.type() != "array")', term),
+            _part_contains('strict $.** ? (@.type() == "object").keyvalue().key', term),
+        ),
+    )
 
 
 def query_history(
@@ -85,13 +111,7 @@ def query_history(
                 RunRow.id.contains(q, autoescape=True),
                 RunRow.spec["packageKey"].astext.contains(q, autoescape=True),
                 RunRow.spec["workflowKey"].astext.contains(q, autoescape=True),
-                # A large output kept as an attachment holds only its reference object here;
-                # JSONB `?` alone also matches an array element or a string equal to the key.
-                ~(
-                    (func.jsonb_typeof(RunRow.output) == "object")
-                    & RunRow.output.has_key("$artifact")
-                )
-                & cast(RunRow.output, String).contains(q, autoescape=True),
+                _output_contains(q),
             )
         )
     for expression, value in (

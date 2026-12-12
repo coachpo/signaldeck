@@ -10,7 +10,7 @@ from typing import Any, Protocol
 
 from app.application.tool_cache import ToolCacheStore, fetched_result, read_cache_key
 from app.domain.execution import ApplicationError
-from app.domain.schema_contract import DomainValidationError, validate_value
+from app.domain.schema_contract import DomainValidationError, json_equal, validate_value
 from app.domain.tool_contracts import (
     PluginRelease,
     ToolCatalog,
@@ -164,7 +164,9 @@ class ToolGateway:
         if previous is None:
             raise RuntimeError("Operation reservation was not durable")
         if (
-            previous.context != context
+            not json_equal(
+                previous.context.model_dump(mode="json"), context.model_dump(mode="json")
+            )
             or previous.tool_id != tool_id
             or previous.effect != tool.effect
             or previous.input_digest != proposed.input_digest
@@ -193,17 +195,9 @@ class ToolGateway:
                     ),
                 ),
             )
-        if self.cache is not None and context.cache_policy is not None:
-            key = read_cache_key(release, tool, arguments, context)
-            cached = await self.cache.get(key, context.cache_policy.ttl_seconds, context.run_id)
-            if cached is not None:
-                validate_value(tool.output_schema, cached.output, "$.cachedOutput")
-                verified = await self._attempt(release, tool, {}, context, verify_only=True)
-                if verified.status != "succeeded":
-                    return await self._complete(context, verified)
-                assert cached.cache_provenance is not None
-                if cached.cache_provenance.expires_at > datetime.now(UTC):
-                    return await self._complete(context, cached)
+        cached = await self._cached_read(release, tool, arguments, context)
+        if cached is not None:
+            return await self._complete(context, cached)
         absence_confirmed = False
         if write_unconfirmed:
             recovered, absence_confirmed = await self._reconcile(release, tool, context)
@@ -222,6 +216,31 @@ class ToolGateway:
             absence_confirmed,
             effect_unconfirmed=previous.status == "unknown" and not absence_confirmed,
         )
+
+    async def _cached_read(
+        self,
+        release: PluginRelease,
+        tool: ToolDefinition,
+        arguments: dict[str, Any],
+        context: ToolInvocationContext,
+    ) -> ToolResult | None:
+        if self.cache is None or context.cache_policy is None:
+            return None
+        key = read_cache_key(release, tool, arguments, context)
+        cached = await self.cache.get(key, context.cache_policy.ttl_seconds, context.run_id)
+        if cached is None:
+            return None
+        try:
+            validate_value(tool.output_schema, cached.output, "$.cachedOutput")
+        except DomainValidationError:
+            # The cache spans Core versions. An older validation rule may have
+            # admitted a value the current Run cannot use; perform a fresh read.
+            return None
+        verified = await self._attempt(release, tool, {}, context, verify_only=True)
+        if verified.status != "succeeded":
+            return verified
+        assert cached.cache_provenance is not None
+        return cached if cached.cache_provenance.expires_at > datetime.now(UTC) else None
 
     async def _reconcile(
         self,

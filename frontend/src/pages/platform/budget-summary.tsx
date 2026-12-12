@@ -1,4 +1,5 @@
-import type { Json } from "@/lib/types/workflow-platform";
+import type { Json, RunDetail } from "@/lib/types/workflow-platform";
+import { frozenBudget, runWorkflow } from "./result-context";
 const labels = [
   ["maxTokens", "累计模型用量"], ["maxOutputTokens", "单次输出"],
   ["maxModelRequests", "模型处理次数"], ["maxToolCalls", "服务操作次数"],
@@ -14,6 +15,16 @@ function formatted(key: string, value: Json | undefined) {
   if (typeof value !== "number") return "未记录";
   return `${value.toLocaleString()}${key === "deadlineSeconds" ? " 秒" : ""}`;
 }
+export function FrozenBudgetSummary({ run }: { run: RunDetail }) {
+  const keys = new Set(Object.values(runWorkflow(run)?.nodes ?? {}).map((node) => node.uses));
+  const agents = Object.fromEntries([...keys].flatMap((key) => {
+    const budget = frozenBudget(run, key);
+    if (!budget) return [];
+    return [[key, { name: run.spec.definition.agents[key]?.name ?? "", budget: { ...budget } }]];
+  }));
+  return <ModelBudgetSummary frozen settings={{ agents }} />;
+}
+
 export function ModelBudgetSummary({ settings, frozen = false }: { settings: Json; frozen?: boolean }) {
   const agents = object(object(settings)?.agents);
   if (!agents) return null;

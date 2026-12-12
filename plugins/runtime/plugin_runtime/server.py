@@ -14,10 +14,10 @@ from urllib.parse import urlsplit
 
 import anyio
 from fastapi import FastAPI
-from jsonschema import Draft202012Validator
 from mcp import types
 from mcp.server.lowlevel import Server
 from plugin_runtime.sessions import PluginSessions
+from plugin_runtime.wire_validation import WireValidator, validate_request_numbers, wire_numbers
 from starlette.routing import Mount
 
 PROTOCOL = "2025-11-25"
@@ -125,6 +125,16 @@ def release(
             or parsed.fragment
         ):
             raise ValueError("Plugin URLs must not contain credentials, queries or fragments")
+    # Browser installation drops fractional zeros in schema values. Keep typed
+    # protocol fields such as timeoutSeconds in their declared representation.
+    tools = [
+        {
+            **item,
+            "inputSchema": wire_numbers(item["inputSchema"]),
+            "outputSchema": wire_numbers(item["outputSchema"]),
+        }
+        for item in tools
+    ]
     result = {
         "pluginId": plugin_id,
         "releaseId": version,
@@ -172,6 +182,10 @@ def application(
     }
     server = Server(binding["pluginId"], version=binding["releaseId"])
     definitions = {item["toolId"]: item for item in binding["tools"]}
+    validators = {
+        name: (WireValidator(item["inputSchema"]), WireValidator(item["outputSchema"]))
+        for name, item in definitions.items()
+    }
 
     @server.list_tools()
     async def list_tools(request: types.ListToolsRequest) -> types.ListToolsResult:
@@ -180,8 +194,8 @@ def application(
                 types.Tool(
                     name=t["toolId"],
                     description=t["description"],
-                    inputSchema=t["inputSchema"],
-                    outputSchema=t["outputSchema"],
+                    inputSchema=validators[t["toolId"]][0].advertised,
+                    outputSchema=validators[t["toolId"]][1].advertised,
                 )
                 for t in definitions.values()
             ]
@@ -208,6 +222,7 @@ def application(
     @server.call_tool(validate_input=False)
     async def call_tool(name: str, arguments: dict):
         try:
+            validate_request_numbers(await server.request_context.request.body())
             metadata = server.request_context.meta
             metadata = metadata.model_dump(by_alias=True) if metadata else {}
             if metadata.get("signaldeck/release") != identity:
@@ -231,6 +246,9 @@ def application(
                     context["resourceBindings"],
                     context["toolGrants"],
                 )
+                # Receipts bypass the tool output validator. Reject nonfinite
+                # numbers before the MCP serializer can turn them into null.
+                json.dumps(result, allow_nan=False)
             else:
                 definition = definitions.get(name)
                 if definition is None or name not in context["toolGrants"]:
@@ -241,10 +259,11 @@ def application(
                         resource, dict
                     ):
                         raise ValueError("resource_not_granted")
-                if list(Draft202012Validator(definition["inputSchema"]).iter_errors(arguments)):
+                inputs, outputs = validators[name]
+                if not inputs.is_valid(arguments):
                     raise ValueError("invalid_tool_input")
                 result = await anyio.to_thread.run_sync(execute, name, arguments, context)
-                if list(Draft202012Validator(definition["outputSchema"]).iter_errors(result)):
+                if not outputs.is_valid(result):
                     raise ValueError("invalid_tool_output")
             return types.CallToolResult(content=[], structuredContent=result)
         except Exception:

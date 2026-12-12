@@ -1,12 +1,11 @@
 export function localDateBoundary(value: string, end = false): string {
   if (!value) return "";
   const [year, month, day] = value.split("-").map(Number);
-  const date = new Date(year, month - 1, day);
-  if (end) {
-    date.setDate(date.getDate() + 1);
-    date.setMilliseconds(-1);
-  }
-  return date.toISOString();
+  if (!end) return new Date(year, month - 1, day).toISOString();
+  // Midnight can be skipped. Construct the next boundary independently, then
+  // subtract in UTC; the server's inclusive upper bound has microsecond precision.
+  const next = new Date(year, month - 1, day + 1);
+  return new Date(next.getTime() - 1).toISOString().replace("Z", "999Z");
 }
 export function localDateValue(value: string | null): string {
   if (!value) return "";

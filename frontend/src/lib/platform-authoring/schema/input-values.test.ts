@@ -55,6 +55,36 @@ it("validates compound choices structurally regardless of object key order", () 
   );
 });
 
+it.each(["__proto__", "constructor", "toString"])("requires an own value for the business field %s", (key) => {
+  const schema = {
+    type: "object",
+    properties: { [key]: { type: "object", title: "业务选项", properties: {} } },
+    required: [key],
+  };
+  expect(inputValueIssues(schema, {})).toEqual([
+    { label: "业务选项", path: [key], message: "请填写此项。" },
+  ]);
+  expect(inputValueIssues(schema, { [key]: {} })).toEqual([]);
+});
+
+it("reports nonmultiples by decimal value, even near a multiple or at large scales", () => {
+  const amounts = {
+    type: "array",
+    items: { type: "number", title: "数量", multipleOf: 0.1 },
+  };
+  expect(inputValueIssues(amounts, [0, 0.3, -0.7, 0.30000000000000004, 1e-12])).toEqual([
+    { label: "数量", path: ["3"], message: "请以 0.1 为间隔填写。" },
+    { label: "数量", path: ["4"], message: "请以 0.1 为间隔填写。" },
+  ]);
+  const tinyStep = { type: "number", multipleOf: 1e-7 };
+  expect(inputValueIssues(tinyStep, 7e-7)).toEqual([]);
+  expect(inputValueIssues(tinyStep, 1e308)).toEqual([]);
+  expect(inputValueIssues(tinyStep, 1.5e-7)).toHaveLength(1);
+  expect(inputValueIssues({ type: "number", multipleOf: 0.3 }, 1e20)).toHaveLength(1);
+  expect(inputValueIssues({ type: "number", multipleOf: 0 }, 1)).toHaveLength(1);
+  expect(inputValueIssues(tinyStep, Infinity)[0].message).toBe("请填写有效数字。");
+});
+
 it("validates all supported numeric, text, collection and omission boundaries with labels", () => {
   expect(
     inputValueIssues(

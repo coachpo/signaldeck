@@ -1,10 +1,11 @@
 import { afterEach, expect, it, vi } from "vitest";
+import { QueryClient } from "@tanstack/react-query";
 import { taskExperienceApi as api } from "./task-experience";
 import { taskDraftApi } from "./task-drafts";
 import { workflowPlatformApi } from "./workflow-platform";
 import { queryKeys } from "@/lib/query-keys";
 import { scheduleConfigKey } from "@/pages/platform/schedule-drafts";
-import type { ExecutionOptions, ScheduleConfig } from "@/lib/types/workflow-platform";
+import type { ExecutionOptions, Json, ScheduleConfig } from "@/lib/types/workflow-platform";
 
 afterEach(() => vi.unstubAllGlobals());
 const executionOptions: ExecutionOptions = { agentBudgets: { writer: { maxTokens: "unlimited", maxOutputTokens: "provider_default", deadlineSeconds: 90 } } };
@@ -29,4 +30,14 @@ it("invalidates preparation identity and schedule dirty state when only budgets 
   expect(queryKeys.platform.workflowPackages.preparation(original)).not.toEqual(queryKeys.platform.workflowPackages.preparation({ ...original, executionOptions }));
   const schedule: ScheduleConfig = { ...original, name: "Repeat", cron: "0 9 * * *", timeZone: "UTC", overlapPolicy: "skip", catchupWindowSeconds: 60, paused: false };
   expect(scheduleConfigKey(schedule)).not.toBe(scheduleConfigKey({ ...schedule, executionOptions }));
+});
+it("preserves all JSON field names in preparation cache identity while ignoring object key order", () => {
+  const client = new QueryClient();
+  const key = (parameters: Json[]) => queryKeys.platform.workflowPackages.preparation({ packageKey: "p", workflowKey: "main", parameters });
+  client.setQueryData(key([{ label: "a", ["__proto__"]: false }, 0]), "review");
+  expect(client.getQueryData(key([{ ["__proto__"]: false, label: "a" }, 0]))).toBe("review");
+  expect(client.getQueryData(key([{ label: "a" }, 0]))).toBeUndefined();
+  expect(client.getQueryData(key([{ label: "a", ["__proto__"]: 0 }, 0]))).toBeUndefined();
+  expect(client.getQueryData(key([0, { label: "a", ["__proto__"]: false }]))).toBeUndefined();
+  client.clear();
 });

@@ -11,6 +11,23 @@ function hasOwnKey(value: object, key: string): boolean {
   return Object.prototype.hasOwnProperty.call(value, key);
 }
 
+function decimalParts(value: number) {
+  const [base, power = "0"] = String(value).split("e");
+  const [whole, fraction = ""] = base.split(".");
+  return { units: BigInt(whole + fraction), exponent: Number(power) - fraction.length };
+}
+
+/** Test the exact decimal values sent as JSON, without rounding near misses. */
+export function isDecimalMultiple(value: number, step: number): boolean {
+  if (!Number.isFinite(value) || !Number.isFinite(step) || step <= 0) return false;
+  const amount = decimalParts(value);
+  const interval = decimalParts(step);
+  const scale = Math.min(amount.exponent, interval.exponent);
+  const scaled = (part: ReturnType<typeof decimalParts>) =>
+    part.units * 10n ** BigInt(part.exponent - scale);
+  return scaled(amount) % scaled(interval) === 0n;
+}
+
 export const TYPED_CONSTRAINTS: Record<string, string[]> = {
   string: ["minLength", "maxLength"],
   integer: ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf"],
@@ -47,7 +64,7 @@ export function validateConstraintValue(node: SchemaIRNode, value: JsonValue, pa
     checkBound("maximum", value, (a, b) => a <= b);
     checkBound("exclusiveMinimum", value, (a, b) => a > b);
     checkBound("exclusiveMaximum", value, (a, b) => a < b);
-    checkBound("multipleOf", value, (a, b) => Math.abs(a / b - Math.round(a / b)) < 1e-10);
+    checkBound("multipleOf", value, isDecimalMultiple);
   }
   if (Array.isArray(value)) {
     checkBound("minItems", value.length, (a, b) => a >= b);

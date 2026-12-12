@@ -7,10 +7,10 @@ import { hasRetainedWork } from "@/lib/retained-work";
 import { queryKeys } from "@/lib/query-keys";
 import type { Schedule, ScheduleConfig } from "@/lib/types/workflow-platform";
 import { SchedulesPage } from "./schedule-list";
-import { scheduleDrafts, scheduleTriggerDrafts } from "./schedule-drafts";
+import { scheduleCreationDrafts, scheduleDrafts, scheduleTriggerDrafts } from "./schedule-drafts";
 
-afterEach(() => { vi.unstubAllGlobals(); scheduleDrafts.clear(); scheduleTriggerDrafts.clear(); });
-function stubSchedules(trigger: (body: { triggerId: string }) => Response) {
+afterEach(() => { vi.unstubAllGlobals(); scheduleCreationDrafts.clear(); scheduleDrafts.clear(); scheduleTriggerDrafts.clear(); });
+function stubSchedules(trigger: (body: { triggerId: string }) => Response | Promise<Response>) {
   vi.stubGlobal("fetch", vi.fn(async (url: string, options?: RequestInit) => {
     if (url.endsWith("/workflow-packages")) return new Response(JSON.stringify({ items: [] }));
     if (url.endsWith("/schedules")) return new Response(JSON.stringify({ items: [{
@@ -38,10 +38,26 @@ it("retains an uncertain manual execution through leaving and returning", async 
   await screen.findByText(/执行请求尚未确认/);
   expect(screen.getByRole("button", { name: "恢复" })).toBeDisabled();
   view.unmount();
+  expect(window.dispatchEvent(new Event("beforeunload", { cancelable: true }))).toBe(false);
   render(ui);
   fireEvent.click(await screen.findByRole("button", { name: "确认执行请求" }));
   await waitFor(() => expect(requests).toHaveLength(2));
   expect(requests[1]).toEqual(requests[0]);
+});
+it("releases the off-page refresh warning when the manual trigger is acknowledged", async () => {
+  let accept!: () => void;
+  const receipt = new Promise<void>((resolve) => { accept = resolve; });
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  stubSchedules(({ triggerId }) => receipt.then(() => json({ triggerId, scheduleId: "s-1", status: "accepted" })));
+  const page = render(schedulesPage(client));
+  fireEvent.click(await screen.findByRole("button", { name: "立即执行" }));
+  await screen.findByText(/执行请求尚未确认/);
+  page.unmount();
+  const canLeave = () => window.dispatchEvent(new Event("beforeunload", { cancelable: true }));
+  expect(canLeave()).toBe(false);
+  accept();
+  await waitFor(() => expect(client.isMutating()).toBe(0));
+  expect(canLeave()).toBe(true);
 });
 it("lists schedules over plain HTTP and uses a new request after an accepted execution", async () => {
   stubInsecureContext();
@@ -161,12 +177,12 @@ it("keeps a sent run request unconfirmed when confirming it finds the schedule's
 });
 
 const retainScheduleDraft = (key: string, value: ScheduleConfig, creationUncertain = false) =>
-  scheduleDrafts.set(key, { value, savedValue: "", creationUncertain, triggerId: "unused", triggerUncertain: false });
+  (value.id ? scheduleDrafts : scheduleCreationDrafts).set(key, { value, saved: { ...value, name: "原始名称" }, creationUncertain });
 
 it("releases retained work after fresh reads confirm missing schedules were deleted", async () => {
   const other = { ...listedSchedule, id: "s-2" };
   retainScheduleDraft(other.id, { ...other, name: "未保存的名称" });
-  scheduleTriggerDrafts.set(listedSchedule.id, "sent-request");
+  scheduleTriggerDrafts.set(listedSchedule.id, { triggerId: "sent-request", inFlight: 0, uncertain: true });
   expect(hasRetainedWork()).toBe(true);
 
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 15_000 } } });
@@ -189,8 +205,8 @@ it("releases retained work after fresh reads confirm missing schedules were dele
 });
 
 it.each([200, 404])("retains a new draft and reuses a trigger identity when absence is not confirmed (detail %i)", async (status) => {
-  retainScheduleDraft("new:null", { ...listedSchedule, id: undefined, creationId: "creation-request" }, true);
-  scheduleTriggerDrafts.set(listedSchedule.id, "sent-request");
+  retainScheduleDraft("null", { ...listedSchedule, id: undefined, creationId: "creation-request" }, true);
+  scheduleTriggerDrafts.set(listedSchedule.id, { triggerId: "sent-request", inFlight: 0, uncertain: true });
   let listed = false;
   const checked: string[] = [];
   const triggered: unknown[] = [];

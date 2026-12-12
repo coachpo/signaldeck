@@ -23,6 +23,22 @@ test("imported workflows retain their contract while named controls and graph ex
   expect(persisted.plans.main.edges[0].sources.sort()).toEqual(["condition", "control", "input"]);
 });
 
+test("date-like business text stays a string when editing and reopening a package", async ({ page, request }) => {
+  const { key } = await seed(request);
+  await page.goto(`/workflow-packages/${key}`);
+  const title = page.getByLabel("工作流集名称", { exact: true });
+  const description = page.getByLabel("用途说明", { exact: true });
+  await title.fill("2026-01-03");
+  await description.fill("2026-01-03T14:00:00Z");
+  const check = page.waitForResponse(response => response.url().endsWith("/validate-manifest"));
+  await page.getByRole("button", { name: "保存工作流", exact: true }).click();
+  expect((await (await check).json()).diagnostics).toEqual([]);
+  await expect(page.getByText("工作流已保存", { exact: true })).toBeVisible();
+  await page.reload();
+  await expect(title).toHaveValue("2026-01-03");
+  await expect(description).toHaveValue("2026-01-03T14:00:00Z");
+});
+
 test("invalid step order is explained at the affected control and never saved", async ({ page, request }) => {
   const { key, pkg } = await seed(request);
   await page.goto(`/workflow-packages/${key}`);

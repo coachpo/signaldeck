@@ -5,25 +5,47 @@ import { runWorkflow } from "./result-context";
 import { fenced } from "./result-text";
 
 type SelectedSection = { kind: Exclude<PresentationSection["kind"], "link">; label: string; path: string[] };
-export type ArtifactPresentation = { sections: SelectedSection[]; unavailable?: boolean };
+export type ArtifactPresentation = { sections: SelectedSection[]; unavailable?: boolean; unverified?: boolean };
+
+// A newer result can include a confirmed attachment before the cached execution
+// record reflects it. Rechecking that record cannot change a frozen declaration.
+const undeclared: ArtifactPresentation = { sections: [], unavailable: true };
+const unverified: ArtifactPresentation = { sections: [], unavailable: true, unverified: true };
+
+export function readableArtifact(run: RunDetail, attachment: ResultAttachment) {
+  return findArtifacts(attachment.reference).some(({ ref }) =>
+    (ref.mediaType.startsWith("text/") || ref.mediaType.includes("json")) &&
+    !artifactPresentation(run, attachment, ref.digest)?.unavailable,
+  );
+}
 
 /** Resolve only selectors owned by this artifact's frozen workflow or node output. */
 export function artifactPresentation(run: RunDetail | undefined, attachment: ResultAttachment, digest: string): ArtifactPresentation | undefined {
-  if (!run) return attachment.evidenceId ? { sections: [], unavailable: true } : undefined;
+  if (!run) return attachment.evidenceId ? unverified : undefined;
   const workflow = runWorkflow(run);
   const item = attachment.evidenceId ? run.evidence.find((evidence) => evidence.id === attachment.evidenceId) : undefined;
   // Tool outputs may differ from their node's mapped output. A node selector is
   // not evidence that its tool envelope has the same shape or business meaning.
-  if (attachment.evidenceId && (!item || item.kind !== "node")) return { sections: [], unavailable: true };
+  if (item?.kind === "tool") {
+    if (!workflow || workflow.presentation) return undeclared;
+    const confirmed = item.status === "succeeded" &&
+      findArtifacts(item.output).some(({ ref }) => ref.digest === digest);
+    return confirmed ? undefined : unverified;
+  }
+  if (item && item.kind !== "node") return undeclared;
+  const prefix = attachment.evidenceId ? `nodes.${item?.nodeId ?? attachment.nodeId}.output` : "workflow.output";
+  const declarations = (workflow?.presentation?.sections ?? [])
+    .filter((section) => section.kind !== "link")
+    .filter((section) => section.ref === prefix || section.ref.startsWith(`${prefix}.`));
+  if (workflow?.presentation && !declarations.length) return undeclared;
+  if (attachment.evidenceId && !item) return unverified;
   if (!workflow?.presentation) return undefined;
   const source = item ? item.output : run.output;
   const location = findArtifacts(source).find(({ ref }) => ref.digest === digest);
-  if (!location) return { sections: [], unavailable: true };
+  if (!location) return unverified;
   const storedPath = location.path.split(".").slice(1);
   if (storedPath.at(-1) === "$artifact") storedPath.pop();
-  const prefix = item ? `nodes.${item.nodeId}.output` : "workflow.output";
-  const sections = (workflow.presentation.sections ?? []).flatMap((declaration): SelectedSection[] => {
-    if (declaration.kind === "link" || (declaration.ref !== prefix && !declaration.ref.startsWith(`${prefix}.`))) return [];
+  const sections = declarations.flatMap((declaration): SelectedSection[] => {
     const selectedPath = declaration.ref.slice(prefix.length).split(".").filter(Boolean);
     const common = Math.min(storedPath.length, selectedPath.length);
     if (!storedPath.slice(0, common).every((part, index) => part === selectedPath[index])) return [];
@@ -42,7 +64,8 @@ export function projectedArtifactValues(text: string, mediaType: string, present
     let value: Json | undefined = root;
     for (const part of section.path) {
       if (!value || typeof value !== "object") { value = undefined; break; }
-      value = Array.isArray(value) ? value[Number(part)] : value[part];
+      if (Array.isArray(value)) value = value[Number(part)];
+      else value = Object.hasOwn(value, part) ? value[part] : undefined;
     }
     return value === undefined ? [] : [{ kind: section.kind, label: section.label, value }];
   });

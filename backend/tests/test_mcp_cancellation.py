@@ -47,14 +47,15 @@ def test_notification_failure_is_bounded_and_preserves_cancellation(outcome, cap
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(
                     cancellation.call_tool(
-                        InterruptedSession(),
+                        InterruptedSession().call_tool(
+                            "example/plugin/write",
+                            {"text": "private-business-input"},
+                            meta={"scope": "private-scope"},
+                        ),
                         client,
                         "http://plugin.test/mcp/",
                         "2025-11-25",
                         lambda: "wire-session",
-                        "example/plugin/write",
-                        {"text": "private-business-input"},
-                        {"scope": "private-scope"},
                     ),
                     timeout=3,
                 )
@@ -96,14 +97,11 @@ def test_cancellation_before_tool_dispatch_never_cancels_initialize():
         async with httpx.AsyncClient(transport=httpx.MockTransport(unexpected)) as client:
             with pytest.raises(asyncio.CancelledError):
                 await cancellation.call_tool(
-                    NotIssued(),
+                    NotIssued().call_tool("example/plugin/write", {}, meta={}),
                     client,
                     "http://plugin.test/mcp/",
                     "2025-11-25",
                     lambda: None,
-                    "example/plugin/write",
-                    {},
-                    {},
                 )
         assert cancellation.request_id is None
 
@@ -141,14 +139,11 @@ def test_repeated_task_cancellation_finishes_one_notification_before_transport_c
         async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
             request = asyncio.create_task(
                 cancellation.call_tool(
-                    HeldSession(),
+                    HeldSession().call_tool("example/plugin/write", {}, meta={}),
                     client,
                     "http://plugin.test/mcp/",
                     "2025-11-25",
                     lambda: None,
-                    "example/plugin/write",
-                    {},
-                    {},
                 )
             )
             try:

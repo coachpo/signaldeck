@@ -21,7 +21,7 @@ from app.domain.execution import (
 from app.domain.launch_bindings import binding_value
 from app.domain.presentation import LinkSection
 from app.domain.resources import ResolvedModelConfiguration, ResolvedToolResourceConfiguration
-from app.domain.schema_contract import validate_value
+from app.domain.schema_contract import encode_finite_json, validate_value
 from app.domain.tool_contracts import PluginRelease, ToolCatalog, canonical_digest
 
 
@@ -66,12 +66,7 @@ class LaunchService:
         if launch_id is not None:
             previous = self.store.get_run_by_launch_id(launch_id)
             if previous is not None:
-                if revision_hash is not None and revision_hash != previous.package_hash:
-                    raise ApplicationError(
-                        "launch_identity_conflict",
-                        "Launch identity has a different package revision",
-                        status=409,
-                    )
+                encode_finite_json(parameters, "$.parameters")
                 # Retry the original command before touching mutable resource/catalog state.
                 # The store still checks the caller's intent and rejects identity conflicts.
                 requested = previous.spec.model_copy(
@@ -83,7 +78,7 @@ class LaunchService:
                         "origin": origin or LaunchOrigin(),
                     }
                 )
-                return self.store.create_run(requested, launch_id)
+                return self._record(requested, launch_id, revision_hash)
         revision = self.store.get_package(package_key, revision_hash)
         if revision is None:
             raise ApplicationError(
@@ -146,7 +141,21 @@ class LaunchService:
             deadline=datetime.now(UTC) + timedelta(seconds=workflow.deadline_seconds),
             origin=origin or LaunchOrigin(),
         )
-        return self.store.create_run(spec, launch_id or str(uuid4()))
+        return self._record(spec, launch_id or str(uuid4()), revision_hash)
+
+    def _record(
+        self, spec: ResolvedRunSpec, launch_id: str, revision_hash: str | None
+    ) -> RunSummary:
+        # A concurrent caller may have won the identity lock since the initial
+        # lookup. Only the stored receipt establishes which revision was accepted.
+        accepted = self.store.create_run(spec, launch_id)
+        if revision_hash is not None and revision_hash != accepted.package_hash:
+            raise ApplicationError(
+                "launch_identity_conflict",
+                "Launch identity has a different package revision",
+                status=409,
+            )
+        return accepted
 
     def _resource(
         self,

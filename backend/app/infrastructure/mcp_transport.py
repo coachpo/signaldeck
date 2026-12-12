@@ -6,12 +6,17 @@ import asyncio
 from typing import Any, Protocol
 
 import httpx
-from mcp import ClientSession
+from mcp import ClientSession, types
 from mcp.client.streamable_http import streamable_http_client
 from opentelemetry.trace import SpanKind, StatusCode
 
 from app.domain.execution import ApplicationError
-from app.domain.schema_contract import materialize_schema
+from app.domain.schema_contract import (
+    encode_finite_json,
+    json_equal,
+    materialize_schema,
+    validate_value,
+)
 from app.domain.tool_contracts import (
     PluginRelease,
     ToolDefinition,
@@ -24,6 +29,25 @@ from app.infrastructure.mcp_cancellation import ToolRequestCancellation
 RELEASE_META = "signaldeck/release"
 CONTEXT_META = "signaldeck/context"
 OPERATION_QUERY_TOOL = "signaldeck/operations/query"
+
+
+async def _call_declared_tool(
+    session: ClientSession,
+    tool: ToolDefinition,
+    arguments: dict[str, Any],
+    metadata: dict[str, Any],
+) -> types.CallToolResult:
+    # ClientSession.call_tool validates with binary float division. Use the same
+    # typed MCP exchange but check the full frozen schema with Core's decimal rules.
+    params = types.CallToolRequestParams(
+        name=tool.tool_id, arguments=arguments, _meta=types.RequestParams.Meta(**metadata)
+    )
+    response = await session.send_request(
+        types.ClientRequest(types.CallToolRequest(params=params)), types.CallToolResult
+    )
+    if not response.isError:
+        validate_value(tool.output_schema, response.structuredContent, "$.output")
+    return response
 
 
 class SecretResolver(Protocol):
@@ -151,9 +175,9 @@ class McpToolTransport:
                         if initialized.protocolVersion != release.protocol_version:
                             return ToolResult(status="failed", code="plugin_protocol_mismatch")
                         catalog = await session.list_tools()
-                        if not self._matches(
-                            release, catalog.model_dump(mode="json", by_alias=True)
-                        ):
+                        # JSON-mode serialization can turn an overflowing schema number
+                        # into null and falsely match a frozen null constraint.
+                        if not self._matches(release, catalog.model_dump(by_alias=True)):
                             return ToolResult(status="failed", code="plugin_release_unavailable")
                         if verify_only:
                             return ToolResult(
@@ -177,23 +201,27 @@ class McpToolTransport:
                             resource_id: context.resource_bindings[resource_id]["scope"]
                             for resource_id in tool.resource_requirements
                         }
+                        metadata = {
+                            CONTEXT_META: wire_context,
+                            RELEASE_META: {
+                                "pluginId": release.plugin_id,
+                                "releaseId": release.release_id,
+                                "artifactDigest": release.artifact_digest,
+                                "contractDigest": release.contract_digest,
+                            },
+                        }
+                        # The operation query returns a receipt, not a tool output.
+                        call = (
+                            session.call_tool(OPERATION_QUERY_TOOL, arguments, meta=metadata)
+                            if query
+                            else _call_declared_tool(session, tool, arguments, metadata)
+                        )
                         response = await cancellation.call_tool(
-                            session,
+                            call,
                             client,
                             release.endpoint,
                             release.protocol_version,
                             streams[2],
-                            OPERATION_QUERY_TOOL if query else tool.tool_id,
-                            arguments,
-                            metadata={
-                                CONTEXT_META: wire_context,
-                                RELEASE_META: {
-                                    "pluginId": release.plugin_id,
-                                    "releaseId": release.release_id,
-                                    "artifactDigest": release.artifact_digest,
-                                    "contractDigest": release.contract_digest,
-                                },
-                            },
                         )
                         raw = response.model_dump(mode="json", by_alias=True)
                         if _contains_credential(raw, tuple(headers.values())):
@@ -208,6 +236,9 @@ class McpToolTransport:
                                 status="unknown", code="plugin_structured_output_missing"
                             )
                         if query:
+                            # Even a not_found receipt must be valid JSON before
+                            # it can authorize another attempt at the write.
+                            encode_finite_json(response.structuredContent, "$.operationReceipt")
                             outcome = ToolResult.model_validate(response.structuredContent)
                             return outcome.model_copy(
                                 update={
@@ -243,9 +274,12 @@ class McpToolTransport:
         if set(advertised) != expected_names or len(advertised) != len(catalog["tools"]):
             return False
         return all(
-            advertised[tool.tool_id]["inputSchema"] == materialize_schema(tool.input_schema)
-            and advertised[tool.tool_id].get("outputSchema")
-            == materialize_schema(tool.output_schema)
+            json_equal(
+                advertised[tool.tool_id]["inputSchema"], materialize_schema(tool.input_schema)
+            )
+            and json_equal(
+                advertised[tool.tool_id].get("outputSchema"), materialize_schema(tool.output_schema)
+            )
             for tool in release.tools
         )
 

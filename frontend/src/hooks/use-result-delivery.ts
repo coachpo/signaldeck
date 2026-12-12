@@ -20,7 +20,10 @@ export function useResultArtifactSelection() {
         queryKey: queryKeys.platform.artifacts.detail(artifact.digest),
         queryFn: () => workflowPlatformApi.artifact(artifact.digest), staleTime: Infinity,
       });
-      setLoaded((values) => ({ ...values, [item.id]: projectedArtifactText(text, artifact.mediaType, item.presentation) }));
+      // Projection may reject incomplete content. React can defer the updater
+      // until render, where the read's error handler would no longer catch it.
+      const projected = projectedArtifactText(text, artifact.mediaType, item.presentation);
+      setLoaded((values) => ({ ...values, [item.id]: projected }));
     } catch {
       setErrors((errors) => ({ ...errors, [item.id]: "附件读取失败。请重试读取或取消选择。" }));
     } finally {

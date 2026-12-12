@@ -19,7 +19,6 @@ from sqlalchemy import (
     select,
     text,
 )
-from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, Session, mapped_column, sessionmaker
 
 from app.domain.execution import ApplicationError
@@ -29,7 +28,8 @@ from app.domain.schedules import (
     ScheduleRecord,
     ScheduleTriggerReceipt,
 )
-from app.infrastructure.platform_models import PlatformBase
+from app.domain.schema_contract import json_equal
+from app.infrastructure.platform_models import BusinessJSONB, PlatformBase
 from app.infrastructure.platform_transactions import lock_identity
 from app.infrastructure.schedule_fires import ScheduleFireRow, ScheduleFireStore
 
@@ -37,7 +37,7 @@ from app.infrastructure.schedule_fires import ScheduleFireRow, ScheduleFireStore
 class ScheduleRow(PlatformBase):
     __tablename__ = "platform_schedules"
     id: Mapped[str] = mapped_column(String, primary_key=True)
-    definition: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    definition: Mapped[dict[str, Any]] = mapped_column(BusinessJSONB)
     revision: Mapped[int] = mapped_column(Integer)
     synced_revision: Mapped[int] = mapped_column(Integer, default=0)
     desired_deleted: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -145,12 +145,8 @@ class ScheduleStore:
                 )
                 session.add(row)
             elif create_only:
-                if (
-                    ScheduleDefinition.model_validate(row.definition).model_dump(
-                        mode="json", by_alias=True
-                    )
-                    != payload
-                ):
+                saved = ScheduleDefinition.model_validate(row.definition)
+                if not json_equal(saved.model_dump(mode="json", by_alias=True), payload):
                     raise ApplicationError(
                         "schedule_identity_conflict",
                         "This creation request already has different settings",
@@ -250,6 +246,14 @@ class ScheduleStore:
             raise error
         return result
 
+    def trigger_receipt(self, schedule_id: str, trigger_id: str) -> ScheduleTriggerReceipt | None:
+        with self.session_factory() as session:
+            schedule = session.get(ScheduleRow, schedule_id)
+            if schedule is None or schedule.desired_deleted:
+                raise ApplicationError("schedule_not_found", "Schedule is unavailable", status=404)
+            row = session.get(ScheduleTriggerRow, (schedule_id, trigger_id))
+            return self._receipt(row) if row is not None else None
+
     def request_trigger(self, schedule_id: str, trigger_id: str) -> ScheduleTriggerReceipt:
         with self.session_factory() as session, session.begin():
             _lock(session, schedule_id)
@@ -258,6 +262,10 @@ class ScheduleStore:
                 raise ApplicationError("schedule_not_found", "Schedule is unavailable", status=404)
             row = session.get(ScheduleTriggerRow, (schedule_id, trigger_id))
             if row is None:
+                if schedule.revision != schedule.synced_revision:
+                    raise ApplicationError(
+                        "schedule_pending", "Schedule is not synchronized", status=503
+                    )
                 previous = session.scalar(
                     select(func.min(ScheduleTriggerRow.identity_time)).where(
                         ScheduleTriggerRow.schedule_id == schedule_id
@@ -313,6 +321,7 @@ class ScheduleStore:
         schedule_id: str,
         trigger_id: str,
         send: Callable[[datetime], Awaitable[None]],
+        task_queue: str,
     ) -> ScheduleTriggerReceipt:
         error: ApplicationError | None = None
         with self.session_factory() as session, session.begin():
@@ -327,7 +336,13 @@ class ScheduleStore:
                         raise ApplicationError(
                             "schedule_deleted", "Schedule was deleted", status=409
                         )
-                    if schedule.revision != schedule.synced_revision:
+                    target = session.get(ScheduleTargetRow, schedule_id)
+                    if (
+                        schedule.revision != schedule.synced_revision
+                        or target is None
+                        or target.revision != schedule.revision
+                        or target.task_queue != task_queue
+                    ):
                         raise ApplicationError(
                             "schedule_pending", "Schedule is not synchronized", status=503
                         )

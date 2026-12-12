@@ -1,14 +1,10 @@
 import { useEffect } from "react";
+import { registerRetainedWork } from "@/lib/retained-work";
 
-/** Keep refresh and tab-close from silently discarding work held in this page. */
+/** Only for work whose lifetime matches the component, such as a hosted frame. */
 export function useUnsavedWork(hasChanges: boolean) {
   useEffect(() => {
     if (!hasChanges) return;
-    const protect = (event: BeforeUnloadEvent) => {
-      event.preventDefault();
-      event.returnValue = "";
-    };
-    window.addEventListener("beforeunload", protect);
-    return () => window.removeEventListener("beforeunload", protect);
+    return registerRetainedWork(() => true, { warnOnUnload: true });
   }, [hasChanges]);
 }

@@ -4,6 +4,7 @@ import json
 from datetime import UTC, datetime
 
 import pytest
+from pydantic import ValidationError
 
 from app.application.result_projection import project_result
 from app.domain.execution import ExecutionEvidence, ResolvedRunSpec, RunDetail
@@ -69,7 +70,10 @@ def evidence(kind, output, **kwargs):
 
 
 @pytest.mark.parametrize("effect", ["read", "write"])
-def test_declared_link_uses_confirmed_frozen_tool_output_offline_and_preserves_ownership(effect):
+@pytest.mark.parametrize("historical", [False, True])
+def test_declared_link_uses_confirmed_frozen_tool_output_offline_and_preserves_ownership(
+    effect, historical
+):
     run = run_fixture()
     schema = {"type": "object", "properties": {"externalKey": {"type": "string"}}}
     tool = ToolDefinition(
@@ -98,6 +102,18 @@ def test_declared_link_uses_confirmed_frozen_tool_output_offline_and_preserves_o
         contract_digest=tool_contract_digest((tool,)),
     )
     run.spec.plugin_releases = [release.model_dump(mode="json", by_alias=True)]
+    if historical:
+        descriptor = run.spec.plugin_releases[0]
+        for field in ("inputSchema", "outputSchema"):
+            descriptor["tools"][0][field]["properties"]["scale"] = {
+                "type": "number",
+                "multipleOf": 0.1,
+                "x-signaldeck-schema": "signaldeck.schema/2",
+                "examples": [0.7000000000000001],
+            }
+        descriptor["contractDigest"] = canonical_digest(descriptor["tools"])
+        with pytest.raises(ValidationError, match="multipleOf"):
+            PluginRelease.model_validate(descriptor)
     run.evidence = [
         evidence("node", {"text": "Renamed mapped value"}),
         evidence(
@@ -122,6 +138,11 @@ def test_declared_link_uses_confirmed_frozen_tool_output_offline_and_preserves_o
     assert uncertain.content_status == ("unknown" if effect == "write" else "partial")
     assert uncertain.unknown_evidence_ids == (["tool"] if effect == "write" else [])
     assert uncertain.read_unknown_evidence_ids == (["tool"] if effect == "read" else [])
+    if historical:
+        run.evidence[1].status = "succeeded"
+        descriptor["contractDigest"] = release.contract_digest
+        with pytest.raises(ValidationError, match="digest mismatch"):
+            project_result(run)
 
 
 def test_historical_business_looking_keys_are_plain_values_and_optional_skip_is_not_missing():
@@ -229,6 +250,27 @@ def test_required_artifact_backed_section_is_deferred_not_missing():
     result = project_result(run)
     assert result.missing == [] and result.deferred_sections == ["Full content"]
     assert result.attachments[0].reference == artifact and result.content_status == "available"
+
+
+def test_generic_artifacts_keep_their_owners_without_inline_reference_sections():
+    run = run_fixture(declared=False)
+    artifact = {
+        "$artifact": {
+            "digest": "sha256:" + "c" * 64,
+            "sizeBytes": 100000,
+            "mediaType": "application/json",
+        }
+    }
+    run.output = {"text": "Inline summary"}
+    run.evidence = [
+        evidence("node", artifact),
+        evidence("tool", artifact, tool_id="example/echo/copy", operation_id="copy"),
+    ]
+    result = project_result(run)
+    assert [section.value for section in result.sections] == [run.output]
+    assert {item.evidence_id for item in result.attachments} == {"node", "tool"}
+    assert all(item.reference == artifact for item in result.attachments)
+    assert not result.missing and result.content_status == "available"
 
 
 def test_model_node_link_ownership_is_matching_tool_not_node_strategy():

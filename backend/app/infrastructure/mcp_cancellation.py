@@ -2,12 +2,11 @@
 
 import asyncio
 import json
-from collections.abc import Callable
-from typing import Any
+from collections.abc import Awaitable, Callable
 
 import anyio
 import httpx
-from mcp import ClientSession, types
+from mcp import types
 
 
 class ToolRequestCancellation:
@@ -24,18 +23,15 @@ class ToolRequestCancellation:
 
     async def call_tool(
         self,
-        session: ClientSession,
+        request: Awaitable[types.CallToolResult],
         client: httpx.AsyncClient,
         endpoint: str,
         protocol: str,
         session_id: Callable[[], str | None],
-        name: str,
-        arguments: dict[str, Any],
-        metadata: dict[str, Any],
     ) -> types.CallToolResult:
         self.request_id = None
         try:
-            return await session.call_tool(name, arguments, meta=metadata)
+            return await request
         except asyncio.CancelledError:
             self.cancelled = True
             await self._notify(client, endpoint, protocol, session_id())

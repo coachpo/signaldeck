@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
-import { useUnsavedWork } from "@/hooks/use-unsaved-work";
-import { forgetSchedule, scheduleTriggerDrafts, useReconcileUnlistedScheduleDrafts } from "./schedule-drafts";
-import { ApiRequestError } from "@/lib/api-client";
-import { randomUUID } from "@/lib/random-uuid";
+import { editorPath } from "@/lib/editor-path";
+import { scheduleConfigKey, scheduleDrafts, useReconcileUnlistedScheduleDrafts, useScheduleSaveNotice } from "./schedule-drafts";
+import { useScheduleTrigger } from "./use-schedule-trigger";
+import { TriggerNotice } from "./schedule-fire-history";
 import { Link } from "react-router";
 import { Button } from "@/components/ui/button";
 import { InventoryPageShell } from "@/components/shared/inventory-page-shell";
@@ -18,6 +18,7 @@ import {
   usePlatformSchedules,
   usePlatformMutations,
   useScheduleFires,
+  useScheduleSaving,
   usePackages,
 } from "@/hooks/use-workflow-platform";
 import { scheduleFireLabel } from "@/lib/schedule-frequency";
@@ -28,24 +29,30 @@ import { RequestError } from "./feedback";
 
 function ScheduleRow({
   schedule: s,
+  pendingRead,
   taskName,
 }: {
   schedule: Schedule;
+  pendingRead: ReturnType<typeof usePlatformSchedules>["pendingRead"];
   taskName: string;
 }) {
   const mutations = usePlatformMutations();
+  const saving = useScheduleSaving(s.id);
+  const read = pendingRead(s.id);
+  const checking = !!read;
   const fires = useScheduleFires(s.id);
   const latest = fires.data?.items
     .slice()
     .sort((a, b) => b.scheduledAt.localeCompare(a.scheduledAt))[0];
-  const [triggerId, setTriggerId] = useState(() => scheduleTriggerDrafts.get(s.id) ?? randomUUID());
-  const [triggerUncertain, setTriggerUncertain] = useState(scheduleTriggerDrafts.has(s.id));
-  // A deleted schedule's run request can no longer be confirmed, so nothing is kept for it.
-  useUnsavedWork(triggerUncertain && !s.desiredDeleted);
+  const { trigger, triggerUncertain, acceptedTrigger, dismissReceipt } = useScheduleTrigger(
+    s.id, !!s.desiredDeleted, read?.triggerId, mutations.triggerSchedule,
+  );
+  const draft = scheduleDrafts.get(s.id);
+  const edited = !s.desiredDeleted && !!draft && scheduleConfigKey(draft.value) !== scheduleConfigKey(s);
   useEffect(() => {
-    if (s.desiredDeleted) forgetSchedule(s.id);
-  }, [s.desiredDeleted, s.id]);
-  const [notice, setNotice] = useState("");
+    if (draft && !edited && scheduleDrafts.get(s.id) === draft) scheduleDrafts.delete(s.id);
+  }, [s.id, draft, edited]);
+  const [notice, setNotice] = useScheduleSaveNotice(s);
   const [error, setError] = useState<unknown>(null);
   return (
     <Card>
@@ -64,7 +71,9 @@ function ScheduleRow({
         <p className="text-sm">
           {scheduleSummary(s.cron)} · {s.timeZone}
         </p>
-        {s.syncErrorCode && (
+        {checking ? (
+          <p role="status" className="text-sm">尚未读到最新设置，暂时不能修改安排。</p>
+        ) : s.syncErrorCode && (
           <p className="text-sm text-destructive">
             {s.desiredDeleted
               ? "删除尚未生效，之前的安排可能仍在执行。系统会继续尝试，也可以打开安排再次删除。"
@@ -93,33 +102,26 @@ function ScheduleRow({
           )}
         </p>
         <RequestError error={error} />
-        {triggerUncertain && (
-          <p role="alert" className="text-sm">
-            执行请求尚未确认，任务可能已经开始。
-            {s.desiredDeleted ? (
-              <>
-                请<Link className="underline" to="/runs?origin=schedule">查看结果</Link>核对，避免重复执行。
-              </>
-            ) : (
-              "请点击“确认执行请求”核对，避免重复执行。"
-            )}
-          </p>
-        )}
-        {notice && (
+        {edited && <p className="text-sm">有尚未保存的修改，请先保存安排再立即执行。</p>}
+        {triggerUncertain && <TriggerNotice schedule={s} />}
+        {(notice || acceptedTrigger) && (
           <p role="status" className="text-sm">
-            {notice}
+            {notice || "已请求执行，打开安排可跟进结果。"}
           </p>
         )}
         <div className="flex flex-wrap gap-2">
           <Button asChild variant="outline">
-            <Link to={`/scheduled-tasks/${encodeURIComponent(s.id)}`}>
+            <Link to={editorPath("/scheduled-tasks", s.id)}>
               查看 {s.name}
             </Link>
           </Button>
           <Button
             variant="outline"
-            disabled={s.desiredDeleted || triggerUncertain || mutations.saveSchedule.isPending}
+            disabled={s.desiredDeleted || triggerUncertain || saving || checking}
             onClick={() => {
+              dismissReceipt();
+              setNotice("");
+              setError(null);
               mutations.saveSchedule
                 .mutateAsync({ ...s, paused: !s.paused })
                 .then((saved) => {
@@ -128,6 +130,7 @@ function ScheduleRow({
                     saved.syncStatus !== "synced" ? "修改已保存，正在确认是否生效。请查看上方状态。" : saved.paused
                       ? "已暂停未来自动执行，当前任务继续运行。"
                       : "已恢复未来自动执行。",
+                    saved,
                   );
                 })
                 .catch(setError);
@@ -137,30 +140,10 @@ function ScheduleRow({
           </Button>
           <Button
             variant="outline"
-            disabled={s.desiredDeleted || mutations.triggerSchedule.isPending}
+            disabled={s.desiredDeleted || edited || saving || (!triggerUncertain && checking) || mutations.triggerSchedule.isPending}
             onClick={() => {
-              const sentBefore = triggerUncertain;
-              scheduleTriggerDrafts.set(s.id, triggerId);
-              setTriggerUncertain(true);
-              mutations.triggerSchedule
-                .mutateAsync({ id: s.id, triggerId })
-                .then((receipt) => {
-                  if (receipt.status !== "accepted")
-                    throw new Error("请求尚未确认，请使用同一请求重试。");
-                  setError(null);
-                  setNotice("已请求执行，打开安排可跟进结果。");
-                  setTriggerUncertain(false);
-                  scheduleTriggerDrafts.delete(s.id);
-                  setTriggerId(randomUUID());
-                })
-                .catch(error => {
-                  // A deleted schedule refuses every request, so a 404 shows only that a first attempt was never recorded.
-                  if (error instanceof ApiRequestError && ([400, 422].includes(error.status) || (error.status === 404 && !sentBefore))) {
-                    setTriggerUncertain(false);
-                    scheduleTriggerDrafts.delete(s.id);
-                  }
-                  setError(error);
-                });
+              setNotice("");
+              trigger().then(() => setError(null)).catch(setError);
             }}
           >
             {triggerUncertain && !s.desiredDeleted ? "确认执行请求" : "立即执行"}
@@ -202,6 +185,7 @@ export function SchedulesPage() {
           <ScheduleRow
             key={s.id}
             schedule={s}
+            pendingRead={schedules.pendingRead}
             taskName={
               packages.data?.items.find((p) => p.key === s.packageKey)
                 ?.definition.workflows[s.workflowKey]?.name ||

@@ -2,16 +2,20 @@ import { Link, useSearchParams } from "react-router";
 import { Button } from "@/components/ui/button";
 import { ResourceStatusBadge } from "@/components/shared/resource-status-strip";
 import type { ExecutionEvidence, Json, JsonObject, RunDetail } from "@/lib/types/workflow-platform";
-import { ResultValue } from "./result-content";
-import { evidenceName } from "./result-context";
+import { findArtifacts } from "./artifact-references";
+import { ResultAttachmentView, ResultValue } from "./result-content";
+import { attemptLabel, evidenceName } from "./result-context";
 import { runSearch } from "./result-navigation";
 import { resultStatusLabels, resultStatusTone } from "./result-labels";
 
 /** This component accepts business values; execution metadata is never passed here. */
 export function ArtifactValue({ value, label, schema }: { value: Json; label: string; schema?: JsonObject }) {
+  const directRef = !schema && findArtifacts(value).some(({ path }) => path === "$");
   return <section aria-label={label} className="flex min-w-0 flex-col gap-3">
     <h3 className="font-medium">{label}</h3>
-    <ResultValue value={value} schema={schema} />
+    {directRef
+      ? <ul><ResultAttachmentView attachment={{ kind: "artifact", label, reference: value }} /></ul>
+      : <ResultValue value={value} schema={schema} />}
   </section>;
 }
 
@@ -36,7 +40,7 @@ export function EvidenceTree({ evidence, selected, run }: {
           <div className="flex flex-wrap items-center gap-2">
             <Button asChild variant={selected === item.id ? "secondary" : "outline"}>
               <Link to={`?${runSearch(search, { tab: "evidence", target: item.id })}`}>
-                {evidenceName(item, run)} · 第 {item.attempt} 次
+                {evidenceName(item, run)} · {attemptLabel(item, children)}
               </Link>
             </Button>
             <ResourceStatusBadge label={item.status === "unknown" ? "结果未确认" : resultStatusLabels[item.status] ?? "等待开始"} tone={resultStatusTone(item.status)} />

@@ -7,7 +7,15 @@ from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
+from app.domain.schema_contract import json_equal
 from app.infrastructure.secret_storage import EncryptedJSONB
+
+
+class BusinessJSONB(JSONB):
+    """Keep SQLAlchemy dirty checking consistent with workflow value equality."""
+
+    def compare_values(self, x: Any, y: Any) -> bool:
+        return json_equal(x, y)
 
 
 class PlatformBase(DeclarativeBase):
@@ -34,7 +42,7 @@ class ResourceRow(PlatformBase):
     __tablename__ = "platform_resources"
     id: Mapped[str] = mapped_column(String, primary_key=True)
     kind: Mapped[str] = mapped_column(String)
-    config: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    config: Mapped[dict[str, Any]] = mapped_column(BusinessJSONB)
     credentials: Mapped[dict[str, Any]] = mapped_column(EncryptedJSONB, deferred=True)
     has_credentials: Mapped[bool] = mapped_column(Boolean)
     credential_revision: Mapped[str] = mapped_column(String)
@@ -61,7 +69,7 @@ class RunRow(PlatformBase):
     launch_digest: Mapped[str] = mapped_column(String)
     spec: Mapped[dict[str, Any]] = mapped_column(JSONB)
     status: Mapped[str] = mapped_column(String)
-    output: Mapped[Any] = mapped_column(JSONB, nullable=True)
+    output: Mapped[Any] = mapped_column(BusinessJSONB, nullable=True)
     error_code: Mapped[str | None] = mapped_column(String)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -85,7 +93,7 @@ class EvidenceRow(PlatformBase):
     id: Mapped[str] = mapped_column(String, primary_key=True)
     run_id: Mapped[str] = mapped_column(ForeignKey("platform_runs.id"), index=True)
     parent_id: Mapped[str | None] = mapped_column(String)
-    payload: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    payload: Mapped[dict[str, Any]] = mapped_column(BusinessJSONB)
 
 
 class OperationRow(PlatformBase):

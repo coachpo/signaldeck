@@ -85,6 +85,14 @@ def test_directory_keeps_historical_and_disabled_pages(
 ) -> None:
     store = PlatformStore(session_factory)
     old, new = release(), release("b", "third-v2")
+    old["configSchema"] = {
+        "type": "number",
+        "multipleOf": 0.1,
+        "x-signaldeck-schema": "signaldeck.schema/2",
+        "default": 0.7000000000000001,
+    }
+    with pytest.raises(ValidationError, match="multipleOf"):
+        PluginRelease.model_validate(old)
     for descriptor in (old, new):
         store.install_plugin("example/third", descriptor)
     mounts = [

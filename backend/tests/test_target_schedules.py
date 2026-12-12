@@ -425,8 +425,13 @@ def test_configuration_failure_and_trigger_response_loss(stores):
                 await service.save(invalid, "bad")
             assert rejected.value.code == "schedule_invalid"
             assert schedule_store.get("bad").sync_status == "failed"
+            with pytest.raises(ApplicationError) as refused:
+                await service.trigger("bad", "rejected-while-invalid")
+            assert refused.value.code == "schedule_invalid"
+            assert schedule_store.pending_triggers() == []
             record = await service.save(definition(), "bad")
             assert record.sync_status == "synced"
+            assert (await service.reconcile())["synchronized"] == 0
 
             def lost_ack(*_):
                 raise RuntimeError("interrupt after engine accepted trigger")
@@ -438,6 +443,14 @@ def test_configuration_failure_and_trigger_response_loss(stores):
             finally:
                 event.remove(ScheduleTriggerRow, "before_update", lost_ack)
             assert schedule_store.pending_triggers()[0].trigger_id == "stable-trigger"
+            # A later edit cannot turn an already dispatched trigger into a
+            # definite rejection and invite a second command from the browser.
+            with pytest.raises(ApplicationError, match="engine rejected"):
+                await service.save(invalid, record.id)
+            with pytest.raises(ApplicationError) as pending:
+                await service.trigger(record.id, "stable-trigger")
+            assert pending.value.code == "schedule_pending" and pending.value.status == 503
+            await service.save(definition(), record.id)
             receipt = await service.trigger(record.id, "stable-trigger")
             assert receipt.status == "accepted"
             assert (await service.trigger(record.id, "stable-trigger")) == receipt
@@ -449,6 +462,36 @@ def test_configuration_failure_and_trigger_response_loss(stores):
             info = (await client.get_schedule_handle(engine_schedule_id(record.id)).describe()).info
             assert info.num_actions == 1
             assert info.num_actions_skipped_overlap == 0
+            await release(client, store.list_runs()[0].id)
+
+    asyncio.run(scenario())
+
+
+def test_recorded_trigger_rpc_rejection_keeps_the_same_pending_identity(stores, monkeypatch):
+    async def scenario():
+        store, schedules, _ = stores
+        async with stack(stores) as (client, service):
+            record = await service.save(definition())
+
+            async def reject(*args, **kwargs):
+                raise RPCError("rejected", RPCStatusCode.INVALID_ARGUMENT, b"")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(client.workflow_service, "patch_schedule", reject)
+                with pytest.raises(ApplicationError) as pending:
+                    await service.trigger(record.id, "same")
+                assert pending.value.status == 503 and pending.value.code == "schedule_pending"
+                assert [row.trigger_id for row in schedules.pending_triggers()] == ["same"]
+            await service.reconcile()
+            receipt = await service.trigger(record.id, "same")
+            assert receipt.status == "accepted" and not schedules.pending_triggers()
+
+            async def started():
+                return len(store.list_runs()) == 1
+
+            await until(started)
+            info = await client.get_schedule_handle(engine_schedule_id(record.id)).describe()
+            assert info.info.num_actions == 1
             await release(client, store.list_runs()[0].id)
 
     asyncio.run(scenario())
@@ -1378,6 +1421,45 @@ def test_schedule_follows_core_upgrade_while_started_fires_keep_their_core(store
                 assert await current.reconcile() == {"synchronized": 1, "failed": 0}
                 assert await current.reconcile() == {"synchronized": 0, "failed": 0}
                 await current.delete(record.id)
+
+    asyncio.run(scenario())
+
+
+def test_pending_trigger_confirms_on_the_current_core_after_an_upgrade(stores, monkeypatch):
+    async def scenario():
+        store, schedules, artifacts = stores
+        upgraded = "sha256:" + "e" * 64
+        async with await server(artifacts) as environment:
+            client = environment.client
+            previous = TemporalScheduleService(client, schedules, task_queue(CORE))
+            current = TemporalScheduleService(client, schedules, task_queue(upgraded))
+            async with worker(client, store), worker(client, store, upgraded):
+                record = await previous.save(definition())
+                pending = schedules.request_trigger(record.id, "pending-at-upgrade")
+                assert pending.status == "pending"
+
+                async def unavailable(_):
+                    raise ApplicationError("schedule_sync_failed", "Unavailable", status=503)
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(current, "_apply", unavailable)
+                    with pytest.raises(ApplicationError, match="Unavailable"):
+                        await current.trigger(record.id, pending.trigger_id)
+                    await current.reconcile()
+                    assert schedules.pending_triggers()[0].trigger_id == pending.trigger_id
+                    assert not store.list_runs()
+
+                confirmed = await current.trigger(record.id, pending.trigger_id)
+                assert confirmed.status == "accepted"
+                assert await current.trigger(record.id, pending.trigger_id) == confirmed
+
+                async def started():
+                    return len(store.list_runs()) == 1
+
+                await until(started)
+                run = store.get_run(store.list_runs()[0].id)
+                assert run.spec.core_artifact == upgraded
+                await release(client, run.id)
 
     asyncio.run(scenario())
 

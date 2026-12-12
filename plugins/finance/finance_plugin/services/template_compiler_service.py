@@ -137,7 +137,12 @@ class TemplateCompilerService:
                     field=field,
                     error="[Invalid selector argument: ]",
                 )
-            reports = self.report_repo.list_all(ticker=ticker.upper() if ticker else None, limit=1)
+            # Only an unqualified .latest may search across all securities.
+            if ticker == "":
+                return ReportSelection(matched=True, report=None, field=field)
+            reports = self.report_repo.list_all(
+                ticker=ticker.upper() if ticker is not None else None, limit=1
+            )
             return ReportSelection(
                 matched=True,
                 report=reports[0] if reports else None,

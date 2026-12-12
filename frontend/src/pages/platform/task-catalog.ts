@@ -24,6 +24,11 @@ export function taskDefaults(schema: JsonObject): Json {
   return initialParameters(schema);
 }
 
+/** Only generated names are shortened; count Unicode code points as the API does. */
+export function suggestedName(title: string, limit: number) {
+  return [...title.trim()].slice(0, limit).join("").trimEnd();
+}
+
 export function availableTasks(packages: WorkflowPackage[]) {
   return packages.flatMap((pkg) =>
     Object.entries(pkg.definition.workflows).map(([workflowKey, workflow]) => ({

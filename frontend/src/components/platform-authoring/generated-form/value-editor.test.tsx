@@ -140,6 +140,88 @@ it("lets a missing boolean be explicitly answered no without adding other defaul
   expect(payload()).toEqual({ approved: false });
 });
 
+it("fills missing required values only on request, preserving siblings instead of applying defaults", () => {
+  const annotated = { "x-signaldeck-schema": "signaldeck.schema/2" };
+  render(
+    <Editor
+      initial={{ entry: { previous: null } }}
+      schema={{
+        type: "object",
+        properties: {
+          entry: {
+            type: "object",
+            properties: {
+              previous: { type: "null" },
+              note: { type: "string", title: "说明", ...annotated, default: "建议" },
+              list: { type: "array", title: "附件", items: { type: "string" }, ...annotated, default: ["示例"] },
+              group: { type: "object", title: "附加信息", properties: {} },
+              extra: { type: "string", ...annotated, default: "不补回" },
+            },
+            required: ["note", "list", "group"],
+          },
+        },
+      }}
+    />,
+  );
+  expect(payload()).toEqual({ entry: { previous: null } });
+  fireEvent.click(screen.getByRole("button", { name: "将说明设为空文本" }));
+  expect(payload()).toEqual({ entry: { previous: null, note: "" } });
+  expect(screen.queryByRole("button", { name: "将说明设为空文本" })).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "将附件设为空列表" }));
+  fireEvent.click(screen.getByRole("button", { name: "将附加信息设为空字段组" }));
+  expect(payload()).toEqual({ entry: { previous: null, note: "", list: [], group: {} } });
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+});
+
+it("withholds invalid empty answers and respects the input lock", () => {
+  const change = vi.fn();
+  render(
+    <ValueEditor
+      value={{}}
+      schema={{
+        type: "object",
+        properties: {
+          note: { type: "string", title: "说明", minLength: 1 },
+          list: { type: "array", title: "附件", items: { type: "string" }, minItems: 1 },
+          group: { type: "object", title: "附加信息", properties: { note: { type: "string" } }, minProperties: 1 },
+          fixed: { type: "string", title: "格式", enum: ["记事"] },
+          empty: { type: "object", title: "选项", properties: {} },
+        },
+        required: ["note", "list", "group", "fixed", "empty"],
+      }}
+      disabled
+      onChange={change}
+    />,
+  );
+  const actions = screen.getAllByRole("button", { name: /设为空/ });
+  expect(actions).toHaveLength(1);
+  expect(actions[0]).toHaveAccessibleName("将选项设为空字段组");
+  expect(actions[0]).toBeDisabled();
+  fireEvent.click(actions[0]);
+  expect(change).not.toHaveBeenCalled();
+});
+
+it("does not offer an empty parent when a required child shares an inherited name", () => {
+  render(
+    <Editor
+      initial={{}}
+      schema={{
+        type: "object", required: ["group"],
+        properties: {
+          group: {
+            type: "object", title: "文档", required: ["__proto__"],
+            properties: { ["__proto__"]: { type: "object", title: "业务选项", properties: {} } },
+          },
+        },
+      }}
+    />,
+  );
+  expect(screen.queryByRole("button", { name: "将文档设为空字段组" })).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "将业务选项设为空字段组" }));
+  expect(payload()).toEqual({ group: { ["__proto__"]: {} } });
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+});
+
 it("preserves nullable values across edits and restores the previous nonempty alternative", () => {
   render(<Editor initial="saved" schema={{ type: ["string", "null"] }} />);
   select("内容填写方式", "空值");

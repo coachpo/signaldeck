@@ -13,6 +13,22 @@ it("renders boolean, null and business-like keys as literal generic values", () 
 
 const artifactQuery = vi.hoisted(() => vi.fn());
 vi.mock("@/hooks/use-workflow-platform", () => ({ useArtifact: artifactQuery }));
+it("shows explicit empty values without confusing them with omitted inputs", () => {
+  render(<ResultValue value={{ text: "", rows: [], options: {}, outcome: null }} />);
+  for (const value of ["空文本", "空列表", "空字段组", "null"]) {
+    expect(screen.getByText(value)).toBeVisible();
+  }
+});
+it("does not turn a business record with file metadata into a platform download", () => {
+  artifactQuery.mockReturnValue({ data: undefined });
+  const record = {
+    digest: `sha256:${"f".repeat(64)}`, sizeBytes: 120, mediaType: "text/plain", title: "业务附件说明",
+  };
+  render(<ResultValue value={record} schema={{ type: "object", properties: { title: { title: "说明" } } }} />);
+  expect(screen.getByText("业务附件说明")).toBeVisible();
+  expect(screen.getByText(record.digest)).toBeVisible();
+  expect(screen.queryByRole("button")).not.toBeInTheDocument();
+});
 it.each([['"# A JSON string"', "# A JSON string"], ['# invalid JSON', '# invalid JSON']])("keeps JSON string and invalid JSON bytes literal: %s", (data, expected) => {
   artifactQuery.mockReturnValue({ data });
   render(<ArtifactReading digest="json" mediaType="application/json" initialOpen />);

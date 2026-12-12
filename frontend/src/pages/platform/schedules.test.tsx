@@ -6,8 +6,8 @@ import { stubInsecureContext } from "@/test/insecure-context";
 import { hasRetainedWork } from "@/lib/retained-work";
 import { queryKeys } from "@/lib/query-keys";
 import { SchedulePage } from "./schedules";
-import { scheduleDrafts, scheduleTriggerDrafts } from "./schedule-drafts";
-afterEach(() => { vi.unstubAllGlobals(); scheduleDrafts.clear(); scheduleTriggerDrafts.clear(); });
+import { scheduleCreationDrafts, scheduleDrafts, scheduleTriggerDrafts } from "./schedule-drafts";
+afterEach(() => { vi.unstubAllGlobals(); scheduleCreationDrafts.clear(); scheduleDrafts.clear(); scheduleTriggerDrafts.clear(); });
 const packages = {
   items: [
     {
@@ -92,6 +92,7 @@ it("inherits business input and keeps one creation identity after an uncertain r
   await screen.findByText(/尚未确认新安排是否已生效/);
   expect(screen.getByRole("textbox", { name: "原文" })).toBeDisabled();
   view.unmount();
+  expect(window.dispatchEvent(new Event("beforeunload", { cancelable: true }))).toBe(false);
   render(ui);
   expect(await screen.findByRole("textbox", { name: "原文" })).toHaveValue("原文内容");
   expect(screen.getByRole("textbox", { name: "原文" })).toBeDisabled();
@@ -165,7 +166,10 @@ function openSchedule(command: (method: string, body?: Record<string, unknown>) 
   render(
     <QueryClientProvider client={client}>
       <MemoryRouter initialEntries={["/scheduled-tasks/s-1"]}>
-        <Routes><Route path="/scheduled-tasks/:scheduleId" element={<SchedulePage />} /></Routes>
+        <Routes>
+          <Route path="/scheduled-tasks/:scheduleId" element={<SchedulePage />} />
+          <Route path="/scheduled-tasks" element={<p>自动执行列表</p>} />
+        </Routes>
       </MemoryRouter>
     </QueryClientProvider>,
   );
@@ -234,6 +238,7 @@ it("shows a schedule as deleted once its deletion has taken effect, even when th
   fireEvent.click(await screen.findByRole("button", { name: "删除" }));
   expect(await screen.findByText("安排已删除")).toBeVisible();
   expect(screen.getByRole("link", { name: "返回自动执行" })).toHaveAttribute("href", "/scheduled-tasks");
+  expect(screen.getByRole("button", { name: "刷新执行记录" })).toBeVisible();
   expect(screen.queryByRole("button", { name: "立即执行" })).not.toBeInTheDocument();
 });
 it("discards edits made before a deletion that is stored but not yet applied", async () => {
@@ -420,6 +425,7 @@ it("keeps nothing for a deleted schedule when reading it again fails", async () 
   expect(await screen.findByText(/请点击“确认执行请求”核对/)).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: "删除安排" }));
   fireEvent.click(await screen.findByRole("button", { name: "删除" }));
+  expect(await screen.findByText("自动执行列表")).toBeVisible();
   await waitFor(() => expect(hasRetainedWork()).toBe(false));
 });
 it("points an unconfirmed run request to the results once the schedule's deletion has taken effect", async () => {

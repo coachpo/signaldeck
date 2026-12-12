@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useCallback, useState } from "react";
 import { Link, useLocation, useSearchParams } from "react-router";
 import { Button } from "@/components/ui/button";
 import { useTaskDraft } from "@/hooks/use-task-drafts";
@@ -12,6 +12,10 @@ import { TaskForm } from "./task-launch";
 
 export function TaskPage() {
   const location = useLocation();
+  const [receipt, setReceipt] = useState<{ page: string; runId: string }>();
+  const showReceipt = useCallback((runId: string) => {
+    setReceipt({ page: location.key, runId });
+  }, [location.key]);
   const [params] = useSearchParams();
   const [initialLaunchId] = useState(() => randomUUID());
   const draftId = params.get("draftId") ?? undefined;
@@ -38,6 +42,12 @@ export function TaskPage() {
     "";
   const pkg = packages.data?.items.find((p) => p.key === packageKey);
   const workflow = pkg?.definition.workflows[workflowKey];
+  // The pending draft is deleted after acceptance. Its subsequent 404 cannot
+  // supersede the receipt for the command this page was waiting for.
+  if (receipt?.page === location.key)
+    return <InventoryStatePanel title="任务已启动" action={
+      <Button asChild><Link to={`/runs/${encodeURIComponent(receipt.runId)}`}>查看已启动的任务</Link></Button>
+    } />;
   if (
     (draftId && storedDraft.isPending) ||
     packages.isPending ||
@@ -70,6 +80,7 @@ export function TaskPage() {
   return (
     <TaskForm
       key={formKey}
+      onAccepted={showReceipt}
       formKey={formKey}
       initialLaunchId={initialLaunchId}
       packageKey={packageKey}

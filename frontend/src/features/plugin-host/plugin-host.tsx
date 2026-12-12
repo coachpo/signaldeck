@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { InventoryStatePanel } from "@/components/shared/inventory-state-panel";
 import { useDisplayMode } from "@/hooks/use-display-mode";
 import { usePluginPages } from "@/hooks/use-plugin-pages";
+import { useUnsavedWork } from "@/hooks/use-unsaved-work";
 import type { PluginPage } from "@/lib/api/plugin-pages";
 import { localPath, ownedPluginUrl, PLUGIN_UI_PROTOCOL, pluginRoute } from "./navigation";
 
@@ -100,13 +101,7 @@ function PluginFrame({ session, active, path, returnTo }: { session: Session; ac
     const timeout = window.setTimeout(() => setFailed(true), 15_000);
     return () => window.clearTimeout(timeout);
   }, [ready, attempt]);
-  useEffect(() => {
-    const warn = (event: BeforeUnloadEvent) => {
-      if (status.dirty || status.busy) { event.preventDefault(); event.returnValue = ""; }
-    };
-    window.addEventListener("beforeunload", warn);
-    return () => window.removeEventListener("beforeunload", warn);
-  }, [status]);
+  useUnsavedWork(status.dirty || status.busy);
 
   return <section hidden={!active} className="flex h-full min-h-0 flex-col" aria-label={session.page.title}>
     {returnPath ? <div className="border-b border-border px-4 py-2"><Link className="text-sm underline" to={returnPath}>返回来源结果</Link></div> : null}

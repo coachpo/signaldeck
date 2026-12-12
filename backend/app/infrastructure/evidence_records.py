@@ -7,6 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.domain.execution import ApplicationError, ExecutionEvidence
+from app.domain.schema_contract import json_equal
 from app.infrastructure.artifact_store import ArtifactStore
 from app.infrastructure.evidence_payloads import persist_value
 from app.infrastructure.platform_models import EvidenceRow, RunRow
@@ -55,14 +56,14 @@ def save_evidence(
     lock_identity(session, "evidence:" + evidence.id)
     row = session.get(EvidenceRow, evidence.id)
     if row is not None:
-        if any(row.payload.get(key) != payload.get(key) for key in IDENTITY_FIELDS):
+        if any(not json_equal(row.payload.get(key), payload.get(key)) for key in IDENTITY_FIELDS):
             raise ApplicationError(
                 "evidence_identity_conflict", "Evidence identity differs", status=409
             )
         if row.payload["status"] in TERMINAL:
             # Timestamp replay differences cannot alter a confirmed execution result.
             stable = ("status", "output", "errorCode", "metadata")
-            if any(row.payload.get(key) != payload.get(key) for key in stable):
+            if any(not json_equal(row.payload.get(key), payload.get(key)) for key in stable):
                 raise ApplicationError(
                     "evidence_result_conflict", "Confirmed evidence is immutable", status=409
                 )

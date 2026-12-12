@@ -12,6 +12,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { usePackages } from "@/hooks/use-workflow-platform";
+import { editorPath } from "@/lib/editor-path";
 import { RequestError } from "./feedback";
 
 export function PackagesPage() {
@@ -58,7 +59,7 @@ export function PackagesPage() {
                     <div className="flex gap-2">
                       <Button asChild variant="outline">
                         <Link
-                          to={`/workflow-packages/${encodeURIComponent(pkg.key)}`}
+                          to={editorPath("/workflow-packages", pkg.key)}
                         >
                           编辑
                         </Link>

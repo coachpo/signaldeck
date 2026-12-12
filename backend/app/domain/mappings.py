@@ -7,7 +7,7 @@ import json
 import re
 from typing import Any
 
-from app.domain.schema_contract import reject
+from app.domain.schema_contract import json_equal, reject, storable_numbers
 
 _REFERENCE = re.compile(
     r"^(?:workflow\.input|nodes\.[a-z][a-z0-9_-]*\.output|agent\.input|tool\.output)"
@@ -162,7 +162,7 @@ def evaluate_condition(condition: dict[str, Any], namespace: dict[str, Any]) -> 
         return True
     left, right = (resolve_mapping(arg, namespace) for arg in args)
     if op in {"eq", "ne"}:
-        equal = _equal(left, right)
+        equal = json_equal(left, right)
         return equal if op == "eq" else not equal
     if isinstance(left, str) and isinstance(right, str):
         comparison = (left > right) - (left < right)
@@ -172,6 +172,7 @@ def evaluate_condition(condition: dict[str, Any], namespace: dict[str, Any]) -> 
         and type(left) is not bool
         and type(right) is not bool
     ):
+        left, right = storable_numbers(left), storable_numbers(right)
         comparison = (left > right) - (left < right)
     else:
         reject("invalid_condition", "$", "Ordered comparison requires compatible scalar values")
@@ -181,19 +182,3 @@ def evaluate_condition(condition: dict[str, Any], namespace: dict[str, Any]) -> 
         "gt": comparison > 0,
         "gte": comparison >= 0,
     }[op]
-
-
-def _equal(left: Any, right: Any) -> bool:
-    if type(left) is bool or type(right) is bool:
-        return type(left) is type(right) and left == right
-    if isinstance(left, (int, float)) and isinstance(right, (int, float)):
-        return bool(left == right)
-    if type(left) is not type(right):
-        return False
-    if isinstance(left, list):
-        return len(left) == len(right) and all(
-            _equal(a, b) for a, b in zip(left, right, strict=True)
-        )
-    if isinstance(left, dict):
-        return left.keys() == right.keys() and all(_equal(left[key], right[key]) for key in left)
-    return bool(left == right)

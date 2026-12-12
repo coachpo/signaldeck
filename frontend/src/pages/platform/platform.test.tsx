@@ -1,4 +1,5 @@
 import {
+  act,
   fireEvent,
   render,
   screen,
@@ -8,6 +9,7 @@ import {
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createMemoryRouter, RouterProvider } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { parseDocument, type Scalar } from "yaml";
 import { PackageStructure } from "./package-structure";
 import {
   parseDefinition,
@@ -54,8 +56,77 @@ function response(data: unknown) {
     headers: { "content-type": "application/json" },
   });
 }
+function packageWithLargeIntegers() {
+  const document = parseDocument(initialPackageSource);
+  document.setIn(["agents", "assistant", "budget"], { maxTokens: 9007199254740993n, maxModelRequests: 12 });
+  for (const owner of [["agents", "assistant"], ["workflows", "main"]])
+    document.setIn([...owner, "inputSchema"], {
+      type: "object", properties: { amount: {
+        type: "integer", "x-signaldeck-schema": "signaldeck.schema/2",
+        default: -9007199254740993n, examples: [9007199254740995n, 123n],
+      } },
+    });
+  return document.toString();
+}
+function expectLargeIntegers(source: string) {
+  const document = parseDocument(source, { intAsBigInt: true });
+  expect(document.errors).toEqual([]);
+  expect(document.getIn(["agents", "assistant", "budget", "maxTokens"])).toBe(9007199254740993n);
+  for (const owner of [["agents", "assistant"], ["workflows", "main"]]) {
+    const field = [...owner, "inputSchema", "properties", "amount"];
+    expect(document.getIn([...field, "default"])).toBe(-9007199254740993n);
+    expect(document.getIn([...field, "examples", 0])).toBe(9007199254740995n);
+  }
+}
 afterEach(() => vi.unstubAllGlobals());
 describe("frozen definition editing", () => {
+  it("preserves exact integers through metadata, numeric and whole-assistant edits", () => {
+    const changed = vi.fn<(source: string) => void>();
+    const editor = (source: string) => <PackageStructure source={source} onChange={changed}
+      catalog={{
+        models: [{ value: "default-model", label: "测试模型" }], connections: [],
+        tools: [{ value: "sample/tools/read", label: "查找资料" }],
+      }} />;
+    const { rerender } = render(editor(packageWithLargeIntegers()));
+    const current = () => changed.mock.lastCall![0];
+    fireEvent.change(screen.getByLabelText("工作流集名称"), { target: { value: "仅改名称" } });
+    expectLargeIntegers(current());
+    rerender(editor(current()));
+    fireEvent.click(screen.getByRole("button", { name: "Assistant" }));
+    fireEvent.change(screen.getByLabelText("模型处理次数数值"), { target: { value: "43" } });
+    rerender(editor(current()));
+    fireEvent.click(screen.getByRole("checkbox", { name: "查找资料" }));
+    expectLargeIntegers(current());
+    expect(parseDefinition(current()).agents.assistant).toMatchObject({
+      tools: ["sample/tools/read"], budget: { maxModelRequests: 43 },
+    });
+  });
+
+  it("exports edited and nested text unambiguously for readers that resolve numeric-looking strings", () => {
+    const source = parseDocument(initialPackageSource);
+    const name = source.getIn(["metadata", "name"], true) as Scalar;
+    name.comment = " keep this comment";
+    const onChange = vi.fn();
+    render(<PackageStructure source={source.toString()} onChange={onChange} />);
+    fireEvent.change(screen.getByLabelText("工作流集名称"), { target: { value: "3_500" } });
+    const schema = {
+      type: "object",
+      properties: {
+        "0b101": {
+          type: "string", "x-signaldeck-schema": "signaldeck.schema/2",
+          default: "09_10", examples: ["0b101", "2026-01-03T14:00:00Z", "1_000.0"],
+        },
+      },
+    };
+    let updated = updateSource(onChange.mock.lastCall![0], ["workflows", "main", "inputSchema"], schema);
+    updated = updateSource(updated, ["agents", "assistant", "inputSchema"], schema);
+    const expected = parseDefinition(updated);
+    expect(expected.metadata.name).toBe("3_500");
+    expect(expected.workflows.main.inputSchema).toEqual(schema);
+    expect(updated).toContain("# keep this comment");
+    expect(parseDocument(updated, { schema: "yaml-1.1" }).toJS()).toEqual(expected);
+  });
+
   it("edits the same document without erasing nodes, comments or constraints", () => {
     const source = "# operator note\n" + initialPackageSource;
     const onChange = vi.fn();
@@ -135,6 +206,195 @@ describe("frozen definition editing", () => {
   });
 });
 describe("new workflow import", () => {
+  it("retains the file's exact integers when importing into an existing package and saving", async () => {
+    const key = "integer-import";
+    const writes: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/validate-manifest") || init?.method === "PATCH") {
+        const source = JSON.parse(String(init?.body)).manifestSource;
+        const definition = parseDefinition(source);
+        if (init?.method === "PATCH") writes.push(source);
+        return response({ ...packageFixture, key, source, definition, diagnostics: [] });
+      }
+      if (url.endsWith("/workflow-packages/" + key)) return response({ ...packageFixture, key });
+      return response({ items: [] });
+    }));
+    renderPage(<PackageEditorPage />, "/workflow-packages/" + key);
+    fireEvent.change(await screen.findByLabelText("选择导入文件"), {
+      target: { files: [new File([packageWithLargeIntegers()], "numbers.yaml")] },
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "替换当前草稿" }));
+    fireEvent.click(screen.getByRole("button", { name: "保存工作流" }));
+    await waitFor(() => expect(writes).toHaveLength(1));
+    expect(parseDefinition(writes[0]).metadata.key).toBe(key);
+    expectLargeIntegers(writes[0]);
+  });
+
+  it("does not save a different workflow under the first file's update confirmation", async () => {
+    const writes: string[] = [];
+    let finishRead!: () => void;
+    let finishList!: () => void;
+    const reading = new Promise<void>((resolve) => { finishRead = resolve; });
+    const listing = new Promise<void>((resolve) => { finishList = resolve; });
+    let lists = 0;
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method === "POST") {
+        const source = JSON.parse(String(init.body)).manifestSource;
+        const definition = parseDefinition(source);
+        if (url.endsWith("/validate-manifest"))
+          return response({ definition, plans: packageFixture.plans, diagnostics: [] });
+        writes.push(definition.metadata.key);
+        return response({ ...packageFixture, key: definition.metadata.key, source, definition });
+      }
+      if (url.endsWith("/workflow-packages")) {
+        if (lists++) await listing;
+        return response({ items: [{ key: "alpha", name: "已有甲" }, { key: "beta", name: "已有乙" }] });
+      }
+      return response({ items: [] });
+    }));
+    const { client } = renderPage(<PackageEditorPage />);
+    const choose = await screen.findByLabelText("选择导入文件");
+    const source = (key: string) => updateSource(initialPackageSource, ["metadata"], { key, name: key });
+    const select = (file: File) => fireEvent.change(choose, { target: { files: [file] } });
+    select(new File([source("alpha")], "alpha.yaml"));
+    fireEvent.click(await screen.findByRole("button", { name: "替换当前草稿" }));
+    const second = new File([source("beta")], "beta.yaml");
+    vi.spyOn(second, "text").mockImplementation(async () => { await reading; return source("beta"); });
+    select(second);
+    expect(choose).toBeEnabled();
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "保存工作流" })); });
+    finishRead();
+    fireEvent.click(await screen.findByRole("button", { name: "替换当前草稿" }));
+    expect(screen.getByLabelText("工作流集名称")).toHaveValue("beta");
+    await act(async () => { finishList(); await listing; });
+    await waitFor(() => expect(client.isFetching()).toBe(0));
+    expect(screen.queryByText(/对应已有的工作流「已有甲」/)).not.toBeInTheDocument();
+    expect(writes).toEqual([]);
+    fireEvent.click(screen.getByRole("button", { name: "保存工作流" }));
+    expect(await screen.findByText(/对应已有的工作流「已有乙」/)).toBeVisible();
+    expect(writes).toEqual([]);
+    fireEvent.click(screen.getByRole("button", { name: "更新已有工作流" }));
+    await waitFor(() => expect(writes).toEqual(["beta"]));
+  });
+
+  it.each(["late success", "late failure", "latest rejected"])("only confirms the last selected workflow (%s)", async (outcome) => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const key = "ordered-" + outcome.replace(" ", "-");
+    const incoming = (name: string) => updateSource(initialPackageSource, ["metadata", "name"], name);
+    const first = new File([incoming("先选的工作流")], "first.yaml");
+    vi.spyOn(first, "text").mockImplementation(async () => {
+      await gate;
+      if (outcome === "late failure") throw new Error("Read failed");
+      return incoming("先选的工作流");
+    });
+    const latest = new File([outcome === "latest rejected" ? "[" : incoming("最后选择的工作流")], "latest.yaml");
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/validate-manifest")) {
+        const source = JSON.parse(String(init?.body)).manifestSource;
+        if (source === "[") return response({
+          diagnostics: [{ code: "invalid_yaml", path: "$", message: "Invalid" }],
+          definition: null, plans: null,
+        });
+        return response({ definition: parseDefinition(source), plans: packageFixture.plans, diagnostics: [] });
+      }
+      if (url.endsWith(`/workflow-packages/${key}`)) return response({ ...packageFixture, key });
+      return response({ items: [] });
+    }));
+    const { client } = renderPage(<PackageEditorPage />, `/workflow-packages/${key}`);
+    const name = await screen.findByLabelText("工作流集名称");
+    fireEvent.change(name, { target: { value: "未保存的原稿" } });
+    const input = screen.getByLabelText("选择导入文件");
+    fireEvent.change(input, { target: { files: [first] } });
+    fireEvent.change(input, { target: { files: [latest] } });
+    const confirm = { name: "替换当前草稿" };
+    if (outcome === "latest rejected") await screen.findByText(/无法导入，当前草稿已保留/);
+    else await screen.findByRole("button", confirm);
+    await act(async () => { release(); await gate; });
+    await waitFor(() => expect(client.isMutating()).toBe(0));
+    expect(name).toHaveValue("未保存的原稿");
+    if (outcome === "latest rejected") {
+      expect(screen.queryByRole("button", confirm)).not.toBeInTheDocument();
+      expect(screen.getByText(/无法导入，当前草稿已保留/)).toBeVisible();
+    } else {
+      fireEvent.click(screen.getByRole("button", confirm));
+      expect(name).toHaveValue("最后选择的工作流");
+      expect(screen.queryByText(/当前草稿已保留/)).not.toBeInTheDocument();
+    }
+  });
+
+  it.each(["input_schema", "max_tokens", "required", "maxAttempts", "business"])("distinguishes renamed or coerced settings from business fields (%s)", async (field) => {
+    const definition = structuredClone(packageFixture.definition);
+    const inputSchema = { type: "object", properties: { input_schema: { type: "string", title: "业务内容" } } };
+    definition.metadata.name = "导入的工作流";
+    definition.agents.assistant.inputSchema = inputSchema;
+    definition.workflows.main.inputSchema = inputSchema;
+    definition.agents.assistant.budget = { maxTokens: 123 };
+    definition.agents.assistant.resources = ["alpha", "zeta"];
+    definition.workflows.main.nodes.answer.maxAttempts = 3;
+    const section = { kind: "markdown" as const, label: "正文", ref: "workflow.output", required: true };
+    definition.workflows.main.presentation = { version: "signaldeck.presentation/1", sections: [section] };
+    const { inputSchema: input, ...workflow } = definition.workflows.main;
+    const source = {
+      ...definition,
+      workflows: { main: {
+        ...workflow,
+        [field === "input_schema" ? field : "inputSchema"]: input,
+        nodes: { answer: { ...workflow.nodes.answer, maxAttempts: field === "maxAttempts" ? "3" : 3 } },
+        presentation: { ...workflow.presentation, sections: [{ ...section, required: field === "required" ? "true" : true }] },
+      } },
+      agents: { assistant: {
+        ...definition.agents.assistant,
+        budget: { [field === "max_tokens" ? field : "maxTokens"]: 123 },
+        resources: ["zeta", "alpha", "zeta"],
+      } },
+    };
+    const key = `checked-${field}`;
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (url.endsWith("/validate-manifest"))
+        return response({ definition, plans: packageFixture.plans, diagnostics: [] });
+      if (url.endsWith(`/workflow-packages/${key}`)) return response({ ...packageFixture, key });
+      return response({ items: [] });
+    }));
+    renderPage(<PackageEditorPage />, `/workflow-packages/${key}`);
+    const name = await screen.findByLabelText("工作流集名称");
+    fireEvent.change(name, { target: { value: "未保存的原稿" } });
+    fireEvent.change(screen.getByLabelText("选择导入文件"), {
+      target: { files: [new File([JSON.stringify(source)], "incoming.yaml")] },
+    });
+    if (field === "business") {
+      fireEvent.click(await screen.findByRole("button", { name: "替换当前草稿" }));
+      expect(name).toHaveValue("导入的工作流");
+      fireEvent.click(screen.getByRole("button", { name: "Main" }));
+      expect(screen.getByDisplayValue("业务内容")).toBeVisible();
+      expect(screen.getByRole("checkbox", { name: "缺少这部分时提醒我" })).toBeChecked();
+    } else {
+      await screen.findByText(/当前草稿已保留|用导入内容替换当前草稿/);
+      expect(screen.queryByRole("button", { name: "替换当前草稿" })).not.toBeInTheDocument();
+      expect(screen.getByText(/当前草稿已保留/)).toHaveAttribute("role", "alert");
+      expect(name).toHaveValue("未保存的原稿");
+    }
+  });
+
+  it("keeps the original if the editor cannot represent an otherwise accepted file", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (url.endsWith("/validate-manifest"))
+        return response({ definition: packageFixture.definition, plans: packageFixture.plans, diagnostics: [] });
+      if (url.endsWith("/workflow-packages/existing")) return response(packageFixture);
+      return response({ items: [] });
+    }));
+    renderPage(<PackageEditorPage />, "/workflow-packages/existing");
+    const name = await screen.findByLabelText("工作流集名称");
+    const incoming: Partial<typeof packageFixture.definition> = { ...packageFixture.definition };
+    delete incoming.apiVersion;
+    fireEvent.change(screen.getByLabelText("选择导入文件"), {
+      target: { files: [new File([JSON.stringify(incoming)], "missing-version.yaml")] },
+    });
+    expect(await screen.findByRole("alert")).toHaveTextContent("当前草稿已保留");
+    expect(screen.queryByRole("button", { name: "替换当前草稿" })).not.toBeInTheDocument();
+    expect(name).toHaveValue(packageFixture.definition.metadata.name);
+  });
+
   it("asks before a new workflow file replaces the workflow it already belongs to", async () => {
     const saves: string[] = [];
     vi.stubGlobal("fetch", vi.fn(async (input: string, options?: RequestInit) => {
@@ -273,7 +533,7 @@ describe("execution inspection", () => {
     renderPage(<EvidenceTree evidence={runFixture.evidence} />);
     const tree = screen.getByLabelText("步骤与服务操作");
     const node = within(tree)
-      .getByRole("link", { name: "任务步骤 · 第 1 次" })
+      .getByRole("link", { name: "任务步骤 · 已尝试 1 次" })
       .closest("li")!;
     expect(
       within(node).getByRole("link", { name: "服务操作 1 · 第 1 次" }),

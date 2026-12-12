@@ -10,6 +10,7 @@ from app.application.definitions import compile_definition, save_definition
 from app.application.launch import LaunchService
 from app.application.package_import import import_source
 from app.application.task_preparation import prepare_task
+from app.domain.definitions import PackageDefinition
 from app.domain.execution import ApplicationError, RunSummary
 from app.domain.schema_contract import DomainValidationError
 from app.infrastructure.platform_store import PlatformStore
@@ -38,7 +39,7 @@ def package_read(record: dict[str, Any]) -> PackageRead:
         name=metadata["name"],
         description=metadata.get("description", ""),
         source=record["source"],
-        definition=definition,
+        definition=PackageDefinition.from_snapshot(definition),
         plans=record["plan"],
         package_hash=record["packageHash"],
         created_at=record["createdAt"],

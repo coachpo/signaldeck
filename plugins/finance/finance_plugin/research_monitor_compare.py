@@ -16,7 +16,6 @@ def validate_observation(scope, payload, cutoff):
     coverage = {c.source_id: c for c in payload.coverage}
     if len(coverage) != len(payload.coverage):
         return False, ["duplicate_source_coverage"]
-    selected = set()
     for source in scope.sources:
         item = coverage.get(source.source_id)
         good = item is not None and item.complete
@@ -30,7 +29,6 @@ def validate_observation(scope, payload, cutoff):
                     seconds=source.max_age_seconds
                 ) <= observed <= datetime.now(UTC)
             for identity in item.evidence_ids:
-                selected.add(identity)
                 row = evidence.get(identity)
                 good = good and row is not None
                 if row is None:
@@ -68,7 +66,7 @@ def validate_observation(scope, payload, cutoff):
     if set(evidence) != attributed:
         valid = False
         warnings.append("evidence_coverage_mismatch")
-    if not selected.intersection(evidence):
+    if not usable_evidence(scope, payload, warnings):
         valid = False
         warnings.append("empty_evidence")
     return valid, warnings

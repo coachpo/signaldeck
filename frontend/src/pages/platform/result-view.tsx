@@ -1,5 +1,7 @@
 import { useDisplayMode } from "@/hooks/use-display-mode";
-import { ModelBudgetSummary } from "./budget-summary";
+import { editorPath } from "@/lib/editor-path";
+import { FrozenBudgetSummary } from "./budget-summary";
+import { attachmentKey } from "./result-delivery";
 import { ModelUsagePanel } from "./model-usage-panel";
 import { ResultMetadataControls } from "./result-metadata";
 import { ResultExport } from "./result-export";
@@ -26,8 +28,8 @@ import { runSearch } from "./result-navigation";
 import { DeclaredResultSections } from "./result-sections";
 import { ResultRepeat } from "./result-repeat";
 import { ResultFreshness } from "./result-freshness";
-import { artifactPresentation } from "./result-artifact-presentation";
-import { recordedTime } from "./result-context";
+import { artifactPresentation, readableArtifact } from "./result-artifact-presentation";
+import { projectionState, recordedTime, withWriteWarning } from "./result-context";
 import {
   ResultValue as Value,
   ResultAttachmentView as Attachment,
@@ -40,20 +42,26 @@ export function ResultPage() {
     return (
       <RequestError error={query.error} retry={() => void query.refetch()} />
     );
-  return <ResultContent key={query.data.runId} result={query.data} />;
+  return <ResultContent key={query.data.runId} result={query.data} query={query} />;
 }
-function ResultContent({ result }: { result: RunResult }) {
+function ResultContent({ result: projected, query }: { result: RunResult; query: ReturnType<typeof useRunResult> }) {
   const [search] = useSearchParams();
   const { expert } = useDisplayMode();
-  const primaryArtifact = result.attachments
-    .filter((a) => a.kind === "artifact" && !a.evidenceId)
-    .flatMap((a) => findArtifacts(a.reference))
-    .find(
-      ({ ref }) =>
-        ref.mediaType.startsWith("text/") || ref.mediaType.includes("json"),
-    )?.ref;
-  const original = useTaskReuse(result.runId);
-  const snapshot = usePlatformRun(result.runId);
+  const original = useTaskReuse(projected.runId);
+  const snapshot = usePlatformRun(projected.runId);
+  const run = snapshot.data;
+  const result = withWriteWarning(projected, run);
+  const checkEffects = result.contentStatus !== projected.contentStatus;
+  const projection = projectionState(result, run);
+  const attachments = result.attachments.map((attachment) => {
+    const digest = findArtifacts(attachment.reference)[0]?.ref.digest ?? "";
+    return {
+      attachment,
+      key: attachmentKey(attachment, digest),
+      presentation: artifactPresentation(run, attachment, digest),
+    };
+  });
+  const unverified = attachments.some(({ presentation }) => presentation?.unverified);
   const mutations = usePlatformMutations();
   const active = result.status === "queued" || result.status === "running";
   return (
@@ -99,7 +107,15 @@ function ResultContent({ result }: { result: RunResult }) {
         />
       }
     >
-      <RequestError error={mutations.cancel.error || original.error} />
+      <RequestError error={mutations.cancel.error} />
+      <RequestError error={query.error} retry={() => void query.refetch()} />
+      {projection === "checking" && snapshot.isPending && <p role="status">正在核对执行记录…</p>}
+      {projection === "outdated" && !query.error && (
+        <InlineStatePanel title="执行记录已有更新" description="请重新核对结果，查看最新确认的内容。">
+          <Button variant="outline" disabled={query.isFetching} onClick={() => void query.refetch()}>重新核对结果</Button>
+        </InlineStatePanel>
+      )}
+      <RequestError error={original.error} retry={() => void original.refetch()} />
       {result.cancelRequestedAt && (
         <InlineStatePanel
           title={
@@ -121,7 +137,14 @@ function ResultContent({ result }: { result: RunResult }) {
           tone="warning"
           title="保存状态待核实"
           description="服务尚未确认是否保存成功。请先检查执行过程或目标位置，避免重复保存。"
-        />
+        >
+          {checkEffects && (
+            <Button variant="outline" disabled={query.isFetching || snapshot.isFetching}
+              onClick={() => { void query.refetch(); void snapshot.refetch(); }}>
+              重新核对保存状态
+            </Button>
+          )}
+        </InlineStatePanel>
       )}
       {result.errorCode && result.status !== "cancelled" && (
         <InlineStatePanel
@@ -174,11 +197,11 @@ function ResultContent({ result }: { result: RunResult }) {
           <h2 className="font-semibold">保存确认</h2>
           <p>此项保存已确认。</p>
         </section>
-      ) : primaryArtifact ? (
+      ) : run && result.attachments.some((attachment) => readableArtifact(run, attachment)) ? (
         <section aria-label="结果正文">
           <p>正文保存在附件中，请选择阅读或下载。</p>
         </section>
-      ) : (
+      ) : projection !== "current" || (attachments.length > 0 && (!run || unverified)) ? null : (
         <InventoryStatePanel
           title={
             active
@@ -194,7 +217,7 @@ function ResultContent({ result }: { result: RunResult }) {
           }
         />
       )}
-      {!!result.sections?.length && !result.attachments.length && <RequestError error={snapshot.error} retry={() => void snapshot.refetch()} />}
+      {!result.attachments.length && <RequestError error={snapshot.error} retry={() => void snapshot.refetch()} />}
       <ResultExport result={result} run={snapshot.data} pendingRun={!snapshot.data} />
       <ResultMetadataControls runId={result.runId} />
       <section className="grid gap-4 border-y border-border py-4 sm:grid-cols-2">
@@ -225,7 +248,7 @@ function ResultContent({ result }: { result: RunResult }) {
           {result.origin.scheduleId && (
             <Link
               className="text-sm underline"
-              to={`/scheduled-tasks/${encodeURIComponent(result.origin.scheduleId)}`}
+              to={editorPath("/scheduled-tasks", result.origin.scheduleId)}
             >
               查看重复安排
             </Link>
@@ -248,19 +271,26 @@ function ResultContent({ result }: { result: RunResult }) {
         <section>
           <h2 className="font-semibold">附件与保存位置</h2>
           <RequestError error={snapshot.error} retry={() => void snapshot.refetch()} />
+          {run && unverified && !snapshot.error && (
+            <InlineStatePanel title="附件来源待核对" description="请更新执行记录，核对后再选择阅读或导出。">
+              <Button variant="outline" disabled={snapshot.isFetching} onClick={() => void snapshot.refetch()}>
+                重新核对附件来源
+              </Button>
+            </InlineStatePanel>
+          )}
           <ul>
-            {result.attachments.map((attachment, i) => (
+            {attachments.map(({ attachment, key, presentation }) => (
               <Attachment
-                key={i}
+                key={key}
                 attachment={attachment}
-                pending={!snapshot.data}
-                presentation={artifactPresentation(snapshot.data, attachment, findArtifacts(attachment.reference)[0]?.ref.digest ?? "")}
+                pending={!run}
+                presentation={presentation}
               />
             ))}
           </ul>
         </section>
       )}
-      {snapshot.data?.spec.effectiveAgentBudgets && <ModelBudgetSummary frozen settings={{ agents: Object.fromEntries(Object.entries(snapshot.data.spec.effectiveAgentBudgets).map(([key, budget]) => [key, { name: snapshot.data?.spec.definition.agents[key]?.name ?? "", budget: { ...budget } }])) }} />}
+      {snapshot.data && <FrozenBudgetSummary run={snapshot.data} />}
       <ModelUsagePanel runId={result.runId} />
       <div className="flex flex-wrap gap-2">
         {result.readUnknownEvidenceIds?.map((id) => (
@@ -278,30 +308,30 @@ function ResultContent({ result }: { result: RunResult }) {
         <Button asChild variant="outline">
           <Link to={`/runs/compare?${new URLSearchParams({ left: result.runId })}`}>比较两次结果</Link>
         </Button>
-        <ResultRepeat result={result} original={original.data} />
+        <ResultRepeat result={result} run={run} original={original.data} />
         <Button asChild variant="outline">
           <Link to={`/tasks/new?fromRun=${encodeURIComponent(result.runId)}`}>
             修改输入后开始
           </Link>
         </Button>
-        <Button asChild variant="outline">
-          <Link
-            to="/scheduled-tasks/new"
-            state={{
-              scheduleInput: original.data
-                ? {
-                    packageKey: original.data.packageKey,
-                    workflowKey: original.data.workflowKey,
-                    parameters: original.data.parameters,
-                    executionOptions: original.data.executionOptions,
-                    name: result.title,
-                  }
-                : undefined,
-            }}
-          >
-            设置重复执行
-          </Link>
-        </Button>
+        {original.data ? (
+          <Button asChild variant="outline">
+            <Link
+              to="/scheduled-tasks/new"
+              state={{
+                scheduleInput: {
+                  packageKey: original.data.packageKey,
+                  workflowKey: original.data.workflowKey,
+                  parameters: original.data.parameters,
+                  executionOptions: original.data.executionOptions,
+                  name: result.title,
+                },
+              }}
+            >
+              设置重复执行
+            </Link>
+          </Button>
+        ) : <Button variant="outline" disabled>设置重复执行</Button>}
         <Button asChild variant="ghost">
           <Link to={`?${runSearch(search, { tab: "evidence" })}`}>
             查看执行过程

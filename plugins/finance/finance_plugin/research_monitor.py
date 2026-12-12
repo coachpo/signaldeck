@@ -106,13 +106,8 @@ def _snapshot(session, identity, invocation):
     return record
 
 
-def _observe(session, payload, invocation):
-    record = _snapshot(session, payload.snapshot_id, invocation)
-    if record.observation is not None:
-        raise ValueError("monitor_snapshot_already_observed")
-    scope = MonitorScope.model_validate(record.scope)
-    valid, warnings = validate_observation(scope, payload, record.cutoff_at)
-    previous = session.scalar(
+def _previous_baseline(session, record, scope):
+    candidates = (
         select(ResearchSnapshot)
         .where(
             ResearchSnapshot.monitor_key == record.monitor_key,
@@ -122,32 +117,46 @@ def _observe(session, payload, invocation):
             ResearchSnapshot.observation["state"].astext != "invalid",
         )
         .order_by(ResearchSnapshot.cutoff_at.desc())
-        .limit(1)
+        .execution_options(yield_per=1)
     )
+    # A historical non-invalid observation can still consist entirely of failed
+    # optional sources. Use the frozen warnings, not today's freshness window.
+    with session.scalars(candidates) as snapshots:
+        for previous in snapshots:
+            payload = Observe.model_validate(previous.evidence)
+            rows = usable_evidence(scope, payload, previous.observation["warnings"])
+            if rows:
+                return previous, payload, rows
+    return None, None, []
+
+
+def _observe(session, payload, invocation):
+    record = _snapshot(session, payload.snapshot_id, invocation)
+    if record.observation is not None:
+        raise ValueError("monitor_snapshot_already_observed")
+    scope = MonitorScope.model_validate(record.scope)
+    valid, warnings = validate_observation(scope, payload, record.cutoff_at)
+    previous, previous_payload, baseline = _previous_baseline(session, record, scope)
     changes = []
-    if previous is not None:
-        previous_payload = Observe.model_validate(previous.evidence)
-        contract_changes, contract_warnings = prediction_changes(
+    if previous is not None and (warnings or previous.observation["warnings"]):
+        # Unverified metadata can explain a gap, never trigger research.
+        _, contract_warnings = prediction_changes(
             usable_evidence(scope, payload, []),
             usable_evidence(scope, previous_payload, []),
             record.cutoff_at,
             previous.cutoff_at,
         )
         warnings.extend(contract_warnings)
-    else:
-        contract_changes = []
     if not valid:
         state = "invalid"
     elif previous is None:
         state = "no_baseline"
     else:
-        changes = contract_changes + changes_since(
-            scope,
-            usable_evidence(scope, payload, warnings),
-            usable_evidence(
-                scope, Observe.model_validate(previous.evidence), previous.observation["warnings"]
-            ),
+        current = usable_evidence(scope, payload, warnings)
+        contract_changes, _ = prediction_changes(
+            current, baseline, record.cutoff_at, previous.cutoff_at
         )
+        changes = contract_changes + changes_since(scope, current, baseline)
         state = "changed" if changes else "unchanged"
     result = ObservationResult(
         snapshot_id=record.id,

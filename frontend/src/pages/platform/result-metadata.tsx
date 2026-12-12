@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useSyncExternalStore } from "react";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { Field, FieldGroup } from "@/components/shared/form-field";
@@ -8,9 +8,26 @@ import type { ResultMetadata } from "@/lib/types/result-metadata";
 import { ApiRequestError } from "@/lib/api-client";
 import { RequestError } from "./feedback";
 import { registerRetainedWork } from "@/lib/retained-work";
-type NoteDraft = { note: string; revision: number };
+type NoteVersion = Pick<ResultMetadata, "note" | "revision">;
+type NoteDraft = {
+  note: string;
+  base: NoteVersion;
+  submitting?: NoteVersion;
+  unconfirmed?: boolean;
+  saveError?: unknown;
+};
 const noteDrafts = new Map<string, NoteDraft>();
-registerRetainedWork(() => noteDrafts.size > 0);
+const hasUnsavedNotes = () => [...noteDrafts.values()].some((draft) => draft.unconfirmed || draft.note !== draft.base.note);
+registerRetainedWork(hasUnsavedNotes);
+function warnBeforeUnload(event: BeforeUnloadEvent) {
+  event.preventDefault();
+  event.returnValue = "";
+}
+const listeners = new Set<() => void>();
+function subscribe(listener: () => void) {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
 
 export function ResultMetadataControls({ runId }: { runId: string }) {
   const query = useResultMetadata(runId);
@@ -20,48 +37,61 @@ export function ResultMetadataControls({ runId }: { runId: string }) {
 }
 function MetadataEditor({ metadata, refresh }: { metadata: ResultMetadata; refresh: () => void }) {
   const mutation = usePatchResultMetadata(metadata.runId);
-  const [draft, updateDraft] = useState<NoteDraft | null>(() => noteDrafts.get(metadata.runId) ?? null);
+  const draft = useSyncExternalStore(subscribe, () => noteDrafts.get(metadata.runId));
+  const pending = mutation.isPending || !!draft?.submitting;
   function setDraft(next: NoteDraft | null) {
     if (next) noteDrafts.set(metadata.runId, next);
     else noteDrafts.delete(metadata.runId);
-    updateDraft(next);
+    // Drafts outlive their editors. A save can also settle while another result is open.
+    if (hasUnsavedNotes()) window.addEventListener("beforeunload", warnBeforeUnload);
+    else window.removeEventListener("beforeunload", warnBeforeUnload);
+    for (const listener of listeners) listener();
   }
-  useEffect(() => {
-    if (!draft || draft.note === metadata.note) return;
-    const preserve = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = ""; };
-    window.addEventListener("beforeunload", preserve);
-    return () => window.removeEventListener("beforeunload", preserve);
-  }, [draft, metadata.note]);
-  const conflict = mutation.error instanceof ApiRequestError && mutation.error.status === 409;
+  async function saveNote({ note, base, unconfirmed }: NoteDraft) {
+    const sent = { note, revision: base.revision };
+    // A lost response can hide a committed change. Returning to the original
+    // text is then another edit until a save or an explicit review confirms the base.
+    setDraft({ note, base, submitting: sent, unconfirmed: unconfirmed || note !== base.note });
+    const result = await mutation.mutateAsync({ expectedRevision: base.revision, note })
+      .then((saved) => ({ saved }), (error: unknown) => ({ error }));
+    // The editor can remount or keep receiving input while the save is in flight.
+    // Only the acknowledged revision may advance the base for those edits.
+    const current = noteDrafts.get(metadata.runId);
+    if (current?.submitting !== sent) return;
+    if ("error" in result) setDraft({ ...current, submitting: undefined, saveError: result.error });
+    else setDraft(result.saved.note === current.note ? null : { note: current.note, base: result.saved });
+  }
+  const error = mutation.error ?? draft?.saveError;
+  const conflict = error instanceof ApiRequestError && error.status === 409;
   function patch(changes: { isFavorite?: boolean; isRead?: boolean }) {
     void mutation.mutateAsync({ expectedRevision: metadata.revision, ...changes }).catch(() => {});
   }
   return <section aria-label="个人结果标记" className="flex min-w-0 flex-col gap-3 border-y border-border py-4">
     <h2 className="font-semibold">个人标记与备注</h2>
     <div className="flex flex-wrap gap-2">
-      <Button variant="outline" aria-pressed={metadata.isFavorite} disabled={mutation.isPending} onClick={() => patch({ isFavorite: !metadata.isFavorite })}>
+      <Button variant="outline" aria-pressed={metadata.isFavorite} disabled={pending} onClick={() => patch({ isFavorite: !metadata.isFavorite })}>
         {metadata.isFavorite ? "取消收藏" : "收藏结果"}
       </Button>
-      <Button variant="outline" disabled={mutation.isPending} onClick={() => patch({ isRead: !metadata.isRead })}>
+      <Button variant="outline" disabled={pending} onClick={() => patch({ isRead: !metadata.isRead })}>
         {metadata.isRead ? "标为未读" : "标为已读"}
       </Button>
-      {!draft && <Button variant="outline" onClick={() => { mutation.reset(); setDraft({ note: metadata.note, revision: metadata.revision }); }}>编辑个人备注</Button>}
+      {!draft && <Button variant="outline" onClick={() => { mutation.reset(); setDraft({ note: metadata.note, base: metadata }); }}>编辑个人备注</Button>}
     </div>
     <p className="text-sm text-muted-foreground">{metadata.isRead ? "结果已读" : "结果未读"}。个人备注与执行正文分别保存；标为已读同时确认当前更新，后续状态变化仍会提示。</p>
     {metadata.note && <p className="whitespace-pre-wrap break-words text-sm">{metadata.note}</p>}
     {conflict ? <InlineStatePanel tone="warning" title="个人标记已在其他窗口更新" description="你的备注草稿仍保留。先读取最新标记，核对后再保存。">
       <Button variant="outline" onClick={refresh}>读取最新标记</Button>
-    </InlineStatePanel> : <RequestError error={mutation.error} />}
+    </InlineStatePanel> : <RequestError error={error} />}
     {draft && <FieldGroup>
       <Field label="个人备注" description="清空后保存可删除备注；不会修改执行结果。刷新或关闭页面前，请先保存备注。">
         <Textarea aria-label="个人备注" maxLength={20000} value={draft.note} onChange={(event) => setDraft({ ...draft, note: event.target.value })} />
       </Field>
-      {draft.revision !== metadata.revision && <InlineStatePanel tone="warning" title="保存版本已变化" description={`最新已保存备注：${metadata.note || "（空）"}`}>
-        <Button variant="outline" onClick={() => { setDraft({ ...draft, revision: metadata.revision }); mutation.reset(); }}>已核对，保留草稿并使用最新版本</Button>
+      {!pending && draft.base.revision !== metadata.revision && <InlineStatePanel tone="warning" title="保存版本已变化" description={`最新已保存备注：${metadata.note || "（空）"}`}>
+        <Button variant="outline" onClick={() => { setDraft({ note: draft.note, base: metadata }); mutation.reset(); }}>已核对，保留草稿并使用最新版本</Button>
       </InlineStatePanel>}
       <div className="flex flex-wrap gap-2">
-        <Button disabled={mutation.isPending || draft.revision !== metadata.revision} onClick={() => void mutation.mutateAsync({ expectedRevision: draft.revision, note: draft.note }).then(() => setDraft(null)).catch(() => {})}>保存个人备注</Button>
-        <Button variant="outline" disabled={mutation.isPending} onClick={() => { setDraft(null); mutation.reset(); }}>取消编辑</Button>
+        <Button disabled={pending || conflict || draft.base.revision !== metadata.revision} onClick={() => void saveNote(draft)}>保存个人备注</Button>
+        <Button variant="outline" disabled={pending} onClick={() => { setDraft(null); mutation.reset(); }}>取消编辑</Button>
       </div>
     </FieldGroup>}
   </section>;

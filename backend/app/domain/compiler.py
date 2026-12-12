@@ -21,10 +21,27 @@ from app.domain.definitions import (
 from app.domain.mapping_types import check_mapping, check_mapping_availability, reference_schema
 from app.domain.mappings import condition_references, mapping_references
 from app.domain.presentation import validate_presentation
-from app.domain.schema_contract import Diagnostic, DomainValidationError, reject
+from app.domain.schema_contract import Diagnostic, DomainValidationError, reject, storable_numbers
+
+
+def _check_object_keys(value: Any, path: str) -> None:
+    # YAML permits distinct keys such as 1 and "1". JSON serialization would
+    # silently collapse them before the closed destination schema sees either.
+    if isinstance(value, dict):
+        for key, child in value.items():
+            if not isinstance(key, str):
+                reject("invalid_definition", path, "Object field names must be strings")
+            _check_object_keys(child, f"{path}.{key}")
+    elif isinstance(value, list):
+        for index, child in enumerate(value):
+            _check_object_keys(child, f"{path}.{index}")
 
 
 def compile_package(package: PackageDefinition | dict[str, Any]) -> CompiledPackage:
+    _check_object_keys(
+        package.model_dump(by_alias=True) if isinstance(package, PackageDefinition) else package,
+        "$",
+    )
     if not isinstance(package, PackageDefinition):
         try:
             package = PackageDefinition.model_validate(package)
@@ -47,13 +64,16 @@ def compile_package(package: PackageDefinition | dict[str, Any]) -> CompiledPack
                         )
                     )
             raise DomainValidationError(diagnostics) from None
+    # Check mapping compatibility against the same numeric values that the
+    # stored revision exposes. Keep submitted list order for diagnostics.
+    canonical = storable_numbers(package.model_dump(mode="json", by_alias=True))
+    package = PackageDefinition.model_validate(canonical)
     for key, agent in package.agents.items():
         _check_agent_references(agent, f"$.agents.{key}")
     plans = {
         key: _compile_workflow(key, workflow, package)
         for key, workflow in sorted(package.workflows.items())
     }
-    canonical = package.model_dump(mode="json", by_alias=True)
     for workflow in canonical["workflows"].values():
         for node in workflow["nodes"].values():
             node["dependsOn"] = sorted(set(node["dependsOn"]))
@@ -61,7 +81,6 @@ def compile_package(package: PackageDefinition | dict[str, Any]) -> CompiledPack
     for agent in canonical["agents"].values():
         agent["tools"] = sorted(set(agent["tools"]))
         agent["resources"] = sorted(set(agent["resources"]))
-    canonical = _storable_numbers(canonical)
     content_hash = hashlib.sha256(
         json.dumps(
             canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
@@ -76,23 +95,6 @@ def compile_package(package: PackageDefinition | dict[str, Any]) -> CompiledPack
             for key, workflow in sorted(canonical_package.workflows.items())
         }
     return CompiledPackage(package=canonical_package, plans=plans, content_hash=content_hash)
-
-
-def _storable_numbers(value: Any) -> Any:
-    """Write numbers as PostgreSQL JSONB returns them, so stored content keeps its hash.
-
-    JSONB drops the sign of -0.0 and returns floats that JSON writes with an exponent, all
-    integral from 1e16 up, as integers. Both forms keep the same numeric value.
-    """
-    if isinstance(value, float):
-        if value == 0:
-            return 0.0
-        return int(value) if abs(value) >= 1e16 else value
-    if isinstance(value, dict):
-        return {key: _storable_numbers(child) for key, child in value.items()}
-    if isinstance(value, list):
-        return [_storable_numbers(child) for child in value]
-    return value
 
 
 def _definition_error_path(value: Any, location: tuple[str | int, ...]) -> str:

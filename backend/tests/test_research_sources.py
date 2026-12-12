@@ -69,6 +69,7 @@ def test_original_excerpt_provenance_cutoff_and_schema(source_http):
     [
         ("application/pdf", b"%PDF scanned", "unavailable"),
         ("text/html", b"<p>Undated news</p>", "publication_unknown"),
+        ("text/plain", b"Undated news", "publication_unknown"),
         ("text/plain", b"", "unavailable"),
     ],
 )
@@ -129,24 +130,148 @@ def test_cutoff_new_york_dst_and_future_clamp():
     assert cutoff(DocumentQuery(as_of_date="2027-01-01"), now) == now
 
 
-def test_sec_automatic_original_uses_accepted_time(source_http, monkeypatch):
+@pytest.fixture(params=["text/html", "text/plain"])
+def sec_document(request, source_http, monkeypatch):
     monkeypatch.setenv("EDGAR_CONTACT_EMAIL", "test@example.com")
-    from oracle_plugin import research_documents_discovery
+    html = request.param == "text/html"
+    filename = "report.htm" if html else "report.txt"
+    recent = {
+        "accessionNumber": ["0000000042-25-000001"],
+        "form": ["8-K"],
+        "filingDate": ["2025-01-03"],
+        "acceptanceDateTime": ["2025-01-03T14:00:00Z"],
+        "primaryDocument": [filename],
+    }
 
-    url = "https://www.sec.gov/Archives/edgar/data/1045810/000104581026000010/report.htm"
-    monkeypatch.setattr(
-        research_documents_discovery,
-        "filing_sources",
-        lambda *a: {"filings": [{"url": url, "acceptedAt": "2026-01-01T10:00:00Z"}]},
-    )
-    source_http(
-        lambda r: httpx.Response(
-            200, text="<p>Original filing</p>", headers={"content-type": "text/html"}
+    def handler(req):
+        if req.url.path == "/files/company_tickers.json":
+            return httpx.Response(200, json={"0": {"ticker": "SAMPLE", "cik_str": 42}})
+        if req.url.path == "/submissions/CIK0000000042.json":
+            return httpx.Response(200, json={"filings": {"recent": recent}})
+        assert req.url.path == f"/Archives/edgar/data/42/000000004225000001/{filename}"
+        body = (
+            '<meta name="datePublished" content="2025-01-03T13:00:00Z"><p>Original filing</p>'
+            if html
+            else "Original filing"
+        )
+        return httpx.Response(200, text=body, headers={"content-type": request.param})
+
+    source_http(handler)
+    return {"symbol": "SAMPLE", "asOfDate": "2025-01-03"}
+
+
+def test_sec_automatic_original_uses_accepted_time(sec_document):
+    from finance_plugin.research_collection import ResearchMergeInput, merge_evidence
+
+    result = lookup_documents(sec_document)
+    assert result.documents[0].status == "read"
+    wire = result.model_dump(mode="json", by_alias=True, exclude_none=True)
+    Draft202012Validator(model_wire_schema(DocumentsResult)).validate(wire)
+    merged = merge_evidence(
+        ResearchMergeInput.model_validate(
+            {
+                **sec_document,
+                "cutoffAt": wire["cutoffAt"],
+                "groups": [wire["evidence"]],
+                "coverageGroups": [wire["coverage"]],
+                "gapGroups": [wire["gaps"]],
+            }
         )
     )
-    result = lookup_documents({"symbol": "NVDA", "asOfDate": "2026-01-02"})
-    assert result.evidence[0].source_id == "sec:0001045810-26-000010"
-    assert result.evidence[0].verified
+    assert merged.gaps == []
+    (excerpt,) = merged.evidence
+    assert excerpt.source_id == "sec:0000000042-25-000001"
+    assert excerpt.published_at == datetime(2025, 1, 3, 14, tzinfo=UTC)
+    assert excerpt.text == "Original filing"
+    assert excerpt.verified
+    assert merged.coverage[0].complete
+    assert merged.coverage[0].evidence_ids == [excerpt.evidence_id]
+
+
+@pytest.mark.parametrize("cutoff_at", ["2025-01-03T14:00:00Z", "2025-01-03T13:59:59Z"])
+def test_sec_acceptance_at_or_after_cutoff_excludes_body_and_evidence(sec_document, cutoff_at):
+    result = lookup_documents({**sec_document, "cutoffAt": cutoff_at})
+    (document,) = result.documents
+    assert document.status == "after_cutoff"
+    assert "document_published_after_cutoff" in document.gaps
+    assert document.text is None and document.excerpt is None and not document.passages
+    assert not result.evidence and not result.coverage[0].evidence_ids
+    assert not result.coverage[0].complete
+
+
+def test_selected_sec_document_uses_the_same_issuer_and_cutoff_as_discovery(sec_document):
+    from finance_plugin.research_collection import ResearchMergeInput, merge_evidence
+
+    url = lookup_documents(sec_document).documents[0].url
+    requested = {**sec_document, "urls": [url], "cik": "0000000042"}
+    early = lookup_documents({**requested, "cutoffAt": "2025-01-03T13:30:00Z"})
+    assert early.documents[0].status == "after_cutoff"
+    assert early.documents[0].text is None and not early.evidence
+    assert not early.coverage[0].complete
+    selected = lookup_documents(requested)
+    assert [doc.url for doc in selected.documents] == [url]
+    assert selected.documents[0].published_at == datetime(2025, 1, 3, 14, tzinfo=UTC)
+    assert selected.coverage[0].complete and selected.evidence[0].verified
+    wire = selected.model_dump(mode="json", by_alias=True, exclude_none=True)
+    for symbol in ("SAMPLE", "OTHER"):
+        merged = merge_evidence(
+            ResearchMergeInput.model_validate(
+                {
+                    **sec_document,
+                    "symbol": symbol,
+                    "cutoffAt": wire["cutoffAt"],
+                    "groups": [wire["evidence"]],
+                    "coverageGroups": [wire["coverage"]],
+                }
+            )
+        )
+        if symbol == "SAMPLE":
+            assert merged.evidence[0].text == "Original filing"
+        else:
+            assert not merged.evidence
+            assert any("symbol mismatch" in gap for gap in merged.gaps)
+
+
+@pytest.mark.parametrize("cik", ["0000000077", "0000000042"])
+def test_selected_sec_document_cannot_bypass_an_issuer_mismatch(source_http, monkeypatch, cik):
+    monkeypatch.setenv("EDGAR_CONTACT_EMAIL", "test@example.com")
+    fetched = []
+
+    def handler(req):
+        if req.url.path == "/files/company_tickers.json":
+            return httpx.Response(200, json={"0": {"ticker": "SAMPLE", "cik_str": 42}})
+        if req.url.path == "/submissions/CIK0000000042.json":
+            return httpx.Response(200, json={"filings": {"recent": {}}})
+        fetched.append(req.url.path)
+        return httpx.Response(
+            200,
+            text='<meta name="datePublished" content="2025-01-03T13:00:00Z"><p>Other issuer</p>',
+            headers={"content-type": "text/html"},
+        )
+
+    source_http(handler)
+    url = "https://www.sec.gov/Archives/edgar/data/77/000000007725000001/other.htm"
+    result = lookup_documents({"urls": [url], "symbol": "SAMPLE", "cik": cik})
+    assert not fetched
+    assert not result.evidence and not result.coverage[0].complete
+    assert any("mismatch" in gap for gap in result.gaps)
+
+
+def test_supplied_sec_path_is_not_independent_verification(source_http, monkeypatch):
+    monkeypatch.setenv("EDGAR_CONTACT_EMAIL", "test@example.com")
+    source_http(
+        lambda req: httpx.Response(
+            200,
+            text='<meta name="datePublished" content="2025-01-03T13:00:00Z"><p>Excerpt</p>',
+            headers={"content-type": "text/html"},
+        )
+    )
+    url = "https://www.sec.gov/Archives/edgar/data/42/000000004225000001/report.htm"
+    result = lookup_documents({"urls": [url]})
+    assert result.documents[0].status == "read"
+    assert result.evidence[0].text == "Excerpt" and not result.evidence[0].verified
+    assert "source_authority_not_independently_confirmed" in result.documents[0].gaps
+    assert not result.coverage[0].complete
 
 
 def selection(venue="polymarket"):

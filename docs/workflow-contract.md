@@ -9,6 +9,8 @@
 
 声明是有限、闭合的数据，复用映射的引用命名空间；不引入任意组件、HTML/CSS、计算表达式、网络访问或另一套条件求值，也不按工作流加载 React 或脚本。需要专用页面的业务由独立插件提供。
 
+包中所有对象的键必须是字符串，包括嵌套映射常量中的键。用 YAML 表示数字形字段名时须加引号，如 `"1"`。未加引号的数字键不会自动转换为同名字符串键，检查、保存和导入均拒绝这种定义。
+
 | 契约 | 线格式及版本 |
 | --- | --- |
 | 包根 | `apiVersion: signaldeck.workflowPackage/v2`。 |
@@ -26,7 +28,11 @@ Workflow `description`、`presentation` 和工具 `resultLinks` 缺省时不进�
 
 默认值只在前端创建新值时物化：新任务输入、计划选定任务时的初始参数，以及用户新增的可选字段或数组项；物化结果就是将要提交的参数。对象默认值按声明原样复制，不递归补充。已有输入、常用配置、历史复用和已保存的计划参数不补值，编辑兄弟字段也不补回被省略的字段；无默认值时的空白编辑模板不是业务默认值。服务端的校验、准备、启动、重跑、调度和历史读取从不补默认值。
 
-`inputHints` 只能指向字符串字段：`ref` 为 `workflow.input.<字段路径>` 且不可重复，`control` 为 `text` 或 `textarea`。表单按 hint 数组顺序排列字段：以完整路径匹配，嵌套组按其首个后代 hint 排序，未声明的字段保持原相对顺序；排序不改变提交参数。
+已有输入缺少必填项时，允许空文本、空列表或空对象的字段可显式设为空；未操作时仍为缺失。工作流的 `multipleOf` 按解析后数字的十进制表示检查，`0.3` 是 `0.1` 的倍数，`0.30000000000000004` 不是。此规则不恢复 JSON 数字解析时已丢失的精度。
+
+包列表、草稿、结果和复用信息读取已存定义；若旧版按浮点商接受了 `default` 或 `examples`，仍能查看这些注解。读取不改写冻结修订，也不代表可按原声明再次执行。检查、保存、准备和新启动均按当前规则校验；已登记的启动请求沿用原身份核对。
+
+`inputHints` 只能指向字符串字段：`ref` 为 `workflow.input.<字段路径>` 且不可重复，`control` 为 `text` 或 `textarea`。表单按 hint 数组顺序排列字段：以完整路径匹配，嵌套组按其首个后代 hint 排序，未声明的字段保持原相对顺序。制作时上移填写提示会一起移动字段、控件和示例，不改变提交参数。
 
 运行标题 `title` 为 `{kind: input, ref}`（引用已声明的字符串输入）或 `{kind: static, text}`。有效标题去除两端空白并截取 300 字符；为空或未声明时依次取冻结的 Workflow `name`、包 `metadata.name` 和 workflow key。历史列表按标题搜索和排序时与结果读取使用同一选择，不从未声明的 title、question 等输入字段推断标题；其余搜索范围见[产品说明](product.md#runs)。
 
@@ -40,7 +46,7 @@ Workflow `description`、`presentation` 和工具 `resultLinks` 缺省时不进�
 
 可选分节缺席不构成业务缺失。`required` 分节只在 Run 终态仍无值时列入 `missing`，`severity: missing` 的 notice 值也列入 `missing`。条件正常跳过的节点单列 `skipped`，失败、阻断、超时和取消的节点单列 `executionIssues`。可能写入的 unknown 证据列入 `unknownEvidenceIds` 并使 `contentStatus` 为 `unknown`；按冻结 effect 证明只读的（分类见[架构说明](../backend/ARCHITECTURE.md#运行与证据)）列入 `readUnknownEvidenceIds`，有分节或附件时 `contentStatus` 为 `partial`；声明不能把两者覆盖为成功。
 
-`body`、`dataTime` 分别取第一个 `markdown`、`dataTime` 分节，`sources` 汇总全部 `sources` 分节，不按输出别名提取。已存为 `$artifact` 的大值不内联：对应分节列入 `deferredSections`，页面可读取或下载确认内容，不把它误报为缺失；投影不为展示读取插件。没有 `presentation` 的 Workflow 以通用分节展示最终输出和各确认节点/工具的输出；声明了 `presentation` 时只显示所声明的分节，`sections` 为空或省略也不回退通用分节。
+`body`、`dataTime` 分别取第一个 `markdown`、`dataTime` 分节，`sources` 汇总全部 `sources` 分节，不按输出别名提取。已存为 `$artifact` 的大值不内联：对应的声明分节列入 `deferredSections`，页面可读取或下载确认内容，不把它误报为缺失；投影不为展示读取插件。没有 `presentation` 的 Workflow 以通用分节展示最终输出和各确认节点/工具的输出，整体存为附件的值只返回有来源的附件，不把引用对象再当作正文。声明了 `presentation` 时只显示所声明的分节，`sections` 为空或省略也不回退通用分节。
 
 ## 插件链接
 

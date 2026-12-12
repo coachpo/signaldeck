@@ -1,5 +1,5 @@
 import type { ExecutionEvidence, Json, JsonObject, RunDetail } from "@/lib/types/workflow-platform";
-import type { ResultSection } from "@/lib/types/result";
+import type { ResultSection, RunResult } from "@/lib/types/result";
 import { asObject, type MappingSource } from "@/lib/platform-authoring/mapping-sources";
 
 export function objectValue(value: Json | undefined): JsonObject | undefined {
@@ -8,6 +8,56 @@ export function objectValue(value: Json | undefined): JsonObject | undefined {
 
 export function runWorkflow(run: RunDetail) {
   return run.spec.definition.workflows[run.workflowKey];
+}
+
+// Reads settle independently. An unresolved write on either side must be
+// visible before rerunning, comparing or exporting the confirmed content.
+export function withWriteWarning(projected: RunResult, run?: RunDetail): RunResult {
+  return run?.id === projected.runId && run.hasUnknownEffects && projected.contentStatus !== "unknown"
+    ? { ...projected, contentStatus: "unknown" }
+    : projected;
+}
+
+/** Bind a new rerun's review to the unresolved operations, not their polling order. */
+export function writeReviewKey(result: RunResult, run?: RunDetail) {
+  const writes = new Set(result.unknownEvidenceIds);
+  if (run?.id === result.runId && run.hasUnknownEffects) {
+    // The detail can reveal a new write before the next projection. Neither a
+    // network attempt nor a known read is a new write to verify.
+    const reads = new Set(result.readUnknownEvidenceIds);
+    for (const item of run.evidence) {
+      if (item.status !== "unknown" || item.kind === "attempt" || reads.has(item.id)) continue;
+      if (item.kind === "tool" && frozenTool(run, item.toolId)?.effect === "read") continue;
+      writes.add(item.id);
+    }
+  }
+  return JSON.stringify([...writes].sort());
+}
+
+/** A terminal Run can still gain a confirmed operation after the result GET.
+ * The detail is a reason to re-read the projection, never a substitute for it. */
+export function projectionState(result?: RunResult, run?: RunDetail) {
+  if (!result) return "current";
+  const pending = new Set(result.unknownEvidenceIds);
+  for (const id of result.readUnknownEvidenceIds ?? []) pending.add(id);
+  if (!pending.size) return "current";
+  if (!run || result.runId !== run.id) return "checking";
+  const resolved = run.evidence.some((item) =>
+    pending.has(item.id) && item.kind !== "attempt" &&
+    (item.status === "succeeded" || item.status === "failed" || item.status === "cancelled" || item.status === "timed_out"),
+  );
+  return resolved ? "outdated" : "current";
+}
+
+export function frozenBudget(run: RunDetail, agent: string) {
+  return run.spec.effectiveAgentBudgets?.[agent] ?? run.spec.definition.agents[agent]?.budget;
+}
+
+export function attemptLabel(item: ExecutionEvidence, evidence: ExecutionEvidence[]) {
+  if (item.kind !== "node") return `第 ${item.attempt} 次`;
+  // A single step record owns zero or more assistant invocations.
+  const count = evidence.filter((entry) => entry.kind === "agent" && entry.parentId === item.id).length;
+  return `已尝试 ${count} 次`;
 }
 
 export function stepName(run: RunDetail, nodeId: string) {

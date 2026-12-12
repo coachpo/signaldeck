@@ -1,4 +1,5 @@
 import type { Json, JsonObject } from "@/lib/types/workflow-platform";
+import { isDecimalMultiple } from "./constraints";
 
 export const valueTypeLabels: Record<string, string> = {
   object: "一组字段",
@@ -211,7 +212,7 @@ export function inputValueIssues(
     bound(
       "multipleOf",
       value,
-      (a, b) => Math.abs(a / b - Math.round(a / b)) < 1e-10,
+      isDecimalMultiple,
       (n) => `请以 ${n} 为间隔填写。`,
     );
   }
@@ -263,12 +264,15 @@ export function inputValueIssues(
       (n) => `最多填写 ${n} 个字段。`,
     );
     Object.entries(fields).forEach(([key, field]) => {
-      if (Object.hasOwn(value, key) || required.includes(key))
+      const present = Object.hasOwn(value, key);
+      if (present || required.includes(key))
         issues.push(
-          ...inputValueIssues(asInputSchema(field), value[key], key, [
-            ...path,
+          ...inputValueIssues(
+            asInputSchema(field),
+            present ? value[key] : undefined,
             key,
-          ]),
+            [...path, key],
+          ),
         );
     });
     if (schema.type === undefined)

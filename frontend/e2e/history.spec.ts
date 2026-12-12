@@ -9,6 +9,27 @@ const timezoneId =
   new Date().getUTCHours() >= 10 ? "Pacific/Kiritimati" : "Pacific/Pago_Pago";
 test.use({ timezoneId });
 
+test.describe("local midnight transition", () => {
+  test.use({ timezoneId: "America/Santiago" });
+  test("the end date includes the last microsecond without leaking into the next day", async ({ page }) => {
+    await page.goto("/runs");
+    const end = page.getByLabel("结束日期", { exact: true });
+    for (const [day, expected] of [
+      ["2026-09-05", "2026-09-06T03:59:59.999999Z"],
+      ["2026-09-06", "2026-09-07T02:59:59.999999Z"],
+    ]) {
+      const read = page.waitForResponse((response) => {
+        const url = new URL(response.url());
+        return url.pathname === "/api/runs" && url.searchParams.get("createdTo") === expected;
+      });
+      await end.fill(day);
+      await expect(page).toHaveURL((url) => url.searchParams.get("createdTo") === expected);
+      expect((await read).ok()).toBeTruthy();
+      await expect(end).toHaveValue(day);
+    }
+  });
+});
+
 async function capture(request: APIRequestContext, packageKey: string, title: string) {
   const parameters = { title, text: `Immutable original for ${title}` };
   const prepared = await request.post(

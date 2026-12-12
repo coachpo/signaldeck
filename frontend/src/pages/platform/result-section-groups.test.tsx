@@ -89,6 +89,30 @@ it("retains deselected content while frozen display information finishes loading
   expect(screen.getByRole("button", { name: "复制所选正文" })).toBeEnabled();
 });
 
+it("keeps a deselected result out of the copy when later confirmations change its position and add a source", async () => {
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+  const client = new QueryClient();
+  const run = genericRun();
+  const first = { ...result, status: "running" as const, sections: [sections[1]] };
+  const { rerender } = render(<QueryClientProvider client={client}><ResultExport result={first} run={run} /></QueryClientProvider>);
+  fireEvent.click(screen.getByText(/选择复制与导出的内容/));
+  fireEvent.click(screen.getByRole("checkbox", { name: "资料整理 · 步骤结果" }));
+  const later = { ...result, sections: [
+    { ...sections[0], value: "新确认的内容" }, sections[2], sections[1],
+  ] };
+  rerender(<QueryClientProvider client={client}><ResultExport result={later} run={run} /></QueryClientProvider>);
+  expect(screen.getByRole("checkbox", { name: "任务结果" })).toBeChecked();
+  expect(screen.getByRole("checkbox", { name: "资料保存 · 服务结果" })).not.toBeChecked();
+  fireEvent.click(screen.getByRole("button", { name: "复制所选正文" }));
+  await screen.findByText("所选确认内容已复制。");
+  const text = writeText.mock.calls[0][0] as string;
+  expect(text).toContain("新确认的内容");
+  expect(text).not.toContain(body);
+  expect(text).toContain("- 资料整理 · 步骤结果");
+  expect(text).toContain("- 资料保存 · 服务结果");
+});
+
 it("waits for frozen display information before default delivery can include duplicates", () => {
   const client = new QueryClient();
   const { rerender } = render(<QueryClientProvider client={client}><ResultExport result={result} pendingRun /></QueryClientProvider>);

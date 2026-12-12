@@ -1,4 +1,4 @@
-"""Bounded explicit original-document retrieval; no discovery or historical archive."""
+"""Bounded original-document retrieval and SEC filing attribution."""
 
 from __future__ import annotations
 
@@ -67,12 +67,17 @@ class DocumentsResult(CamelModel):
     gaps: list[str] = Field(default_factory=list)
 
 
-def source_identity(url: str) -> str:
-    if (urlsplit(url).hostname or "") in ("www.sec.gov", "sec.gov", "data.sec.gov"):
-        match = re.search(r"/data/[0-9]+/([0-9]{10})([0-9]{2})([0-9]{6})/", url)
-        if match:
-            return "sec:" + "-".join(match.groups())
-    return digest(url.encode())
+def _sec_filing(url: str) -> tuple[str, str] | None:
+    parts = urlsplit(url)
+    if parts.hostname not in ("www.sec.gov", "sec.gov", "data.sec.gov"):
+        return None
+    match = re.match(
+        r"^/Archives/edgar/data/([0-9]+)/([0-9]{10})([0-9]{2})([0-9]{6})/", parts.path
+    )
+    if not match:
+        return None
+    issuer, *accession = match.groups()
+    return issuer.lstrip("0"), "sec:" + "-".join(accession)
 
 
 def digest(value: bytes) -> str:
@@ -136,26 +141,47 @@ def lookup_documents(arguments: dict) -> DocumentsResult:
     bound = cutoff(query, now)
     documents = []
     urls = list(query.urls)
-    published = {}
+    accepted_at = {}
+    listed = set()
+    resolved_cik = None
     discovery_gaps = []
-    if not urls and (query.symbol or query.cik):
+    scoped = bool(query.symbol or query.cik)
+    if scoped and (not urls or any(_sec_filing(url) for url in urls)):
         from .research_documents_discovery import filing_sources
 
         discovery = filing_sources(query.symbol, query.cik, query.as_of_date)
         discovery_gaps = [
             str(w.get("code", "sec_source_warning")) for w in discovery.get("warnings", [])
         ]
+        if discovery.get("cik"):
+            resolved_cik = str(discovery["cik"]).lstrip("0")
         for filing in discovery.get("filings", []):
-            if filing.get("url"):
-                urls.append(filing["url"])
-                published[filing["url"]] = timestamp(filing.get("acceptedAt"))
+            url = filing.get("url")
+            if not url:
+                continue
+            if not query.urls:
+                urls.append(url)
+            listed.add(url)
+            if archive := _sec_filing(url):
+                accepted_at[archive] = timestamp(filing.get("acceptedAt"))
     with httpx.Client(
         timeout=httpx.Timeout(10), headers={"User-Agent": "SignalDeck research"}
     ) as client:
         for url in dict.fromkeys(urls[:5]):
+            archive = _sec_filing(url)
             item = Document(
-                source_id=source_identity(url), url=url, retrieved_at=now, status="unavailable"
+                source_id=archive[1] if archive else digest(url.encode()),
+                url=url,
+                retrieved_at=now,
+                status="unavailable",
             )
+            # An explicit link selects a document, not a different issuer.
+            if query.urls and scoped and archive and archive[0] != resolved_cik:
+                item.gaps.append(
+                    "sec_document_issuer_mismatch" if resolved_cik else "sec_issuer_unconfirmed"
+                )
+                documents.append(item)
+                continue
             try:
                 headers = {}
                 if (urlsplit(url).hostname or "") in ("www.sec.gov", "sec.gov", "data.sec.gov"):
@@ -166,15 +192,17 @@ def lookup_documents(arguments: dict) -> DocumentsResult:
                 raw, kind = fetch(client, url, headers=headers)
                 item.retrieved_at = datetime.now(UTC)
                 item.document_digest = digest(raw)
+                page_published = None
                 if "html" in kind:
                     parser = OriginalHTML()
                     parser.feed(raw.decode("utf-8", errors="replace"))
                     body = parser.body()
-                    item.published_at = published.get(url) or parser.published
+                    page_published = parser.published
                 elif kind.startswith("text/plain"):
                     body = raw.decode("utf-8", errors="replace").strip()
                 else:
                     raise ValueError("unsupported_document_format")
+                item.published_at = accepted_at.get(archive) or page_published
                 if not body:
                     raise ValueError("empty_document")
                 item.status = "read"
@@ -194,7 +222,7 @@ def lookup_documents(arguments: dict) -> DocumentsResult:
                 item.locator = "; ".join(p.locator for p in item.passages)
                 if sum(len(p.text) for p in item.passages) < len(body):
                     item.gaps.append("selected_passages_only; remainder_not_returned")
-                if not item.source_id.startswith("sec:"):
+                if not archive or url not in listed:
                     item.gaps.append("source_authority_not_independently_confirmed")
             except httpx.HTTPError:
                 # Do not echo upstream exceptions containing deployment headers/credentials.
@@ -221,7 +249,8 @@ def lookup_documents(arguments: dict) -> DocumentsResult:
             retrieved_at=d.retrieved_at,
             text=p.text,
             locator=p.locator,
-            verified=d.status == "read" and d.source_id.startswith("sec:"),
+            verified=d.status == "read" and d.source_id.startswith("sec:") and d.url in listed,
+            symbol=query.symbol if d.url in listed else None,
             source_type=(
                 "sec"
                 if (urlsplit(d.url).hostname or "") in ("www.sec.gov", "sec.gov", "data.sec.gov")

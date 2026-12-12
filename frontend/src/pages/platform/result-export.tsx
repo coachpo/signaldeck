@@ -3,6 +3,7 @@ import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { useResultArtifactSelection } from "@/hooks/use-result-delivery";
 import { copyText } from "@/lib/clipboard";
+import { projectionState } from "./result-context";
 import type { RunResult } from "@/lib/types/result";
 import type { RunDetail } from "@/lib/types/workflow-platform";
 import { confirmedContents, downloadMarkdown, exportMarkdown, readableContent, type ConfirmedContent } from "./result-delivery";
@@ -13,7 +14,11 @@ export function ResultExport({ result, run, pendingRun = false }: { result: RunR
   const [status, setStatus] = useState("");
   const [busy, setBusy] = useState(false);
   const artifacts = useResultArtifactSelection();
-  const isSelected = (item: ConfirmedContent) => (item.aliases ?? [item.id]).some((id) => choices[id] ?? !item.artifact);
+  const isSelected = (item: ConfirmedContent) => {
+    // A newly confirmed duplicate carries no choice of its own.
+    const selected = (item.aliases ?? [item.id]).find((id) => choices[id] !== undefined);
+    return selected ? choices[selected] : !item.artifact;
+  };
   const selected = options.filter(isSelected);
   async function deliver(copy: boolean) {
     setStatus("");
@@ -36,6 +41,7 @@ export function ResultExport({ result, run, pendingRun = false }: { result: RunR
   }
   const unread = selected.some((item) => item.artifact && (pendingRun || artifacts.loaded[item.id] === undefined));
   const awaitingSections = pendingRun && !!result.sections?.length;
+  if (!options.length && projectionState(result, run) !== "current") return null;
   return <section className="flex min-w-0 flex-col gap-3" aria-label="复制与导出">
     <details>
       <summary className="cursor-pointer">选择复制与导出的内容（已选 {selected.length} / {options.length} 项）</summary>

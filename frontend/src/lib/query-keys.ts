@@ -1,4 +1,10 @@
 const root = ["api", "platform"] as const;
+function preparationIdentity(input: object) {
+  // TanStack's default hash sorts by assignment into {}, losing own "__proto__" fields.
+  return JSON.stringify(input, (_key, value) => value && typeof value === "object" && !Array.isArray(value)
+    ? Object.fromEntries(Object.keys(value).sort().map((key) => [key, value[key]]))
+    : value);
+}
 function resourceKeys(name: string) {
   const all = [...root, name] as const;
   return {
@@ -13,7 +19,7 @@ export const queryKeys = {
     workflowPackages: {
       ...resourceKeys("workflowPackages"),
       preparation: (input: object) =>
-        [...root, "workflowPackages", "preparation", input] as const,
+        [...root, "workflowPackages", "preparation", preparationIdentity(input)] as const,
     },
     runs: {
       ...resourceKeys("runs"),

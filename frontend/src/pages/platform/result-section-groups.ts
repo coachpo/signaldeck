@@ -2,8 +2,8 @@ import type { ResultSection } from "@/lib/types/result";
 import type { Json, RunDetail } from "@/lib/types/workflow-platform";
 import { runWorkflow } from "./result-context";
 
-export type SectionSource = Pick<ResultSection, "label" | "evidenceId" | "nodeId"> & { index: number };
-type SectionGroup = { section: ResultSection; index: number; sources: SectionSource[] };
+export type SectionSource = Pick<ResultSection, "label" | "evidenceId" | "nodeId"> & { id: string; index: number };
+type SectionGroup = { section: ResultSection; sources: SectionSource[] };
 
 function sameValue(left: Json, right: Json): boolean {
   if (left === right) return true;
@@ -18,11 +18,18 @@ export function groupResultSections(sections: ResultSection[], run?: RunDetail):
   const workflow = run && runWorkflow(run);
   const generic = !!workflow && !workflow.presentation;
   const groups: SectionGroup[] = [];
+  const counts = new Map<string, number>();
   sections.forEach((section, index) => {
-    const source = { index, label: section.label, evidenceId: section.evidenceId, nodeId: section.nodeId };
+    // Another output can appear ahead of this one on the next poll. Only the order
+    // within the same frozen output is stable, including repeated declarations.
+    const origin = section.kind === "link" ? section.toolEvidenceId : section.evidenceId;
+    const owner = `${section.kind}:${origin ?? ""}`;
+    const ordinal = counts.get(owner) ?? 0;
+    counts.set(owner, ordinal + 1);
+    const source = { id: `section:${ordinal}:${owner}`, index, label: section.label, evidenceId: section.evidenceId, nodeId: section.nodeId };
     const existing = generic && section.kind === "value" ? groups.find((group) => group.section.kind === "value" && sameValue(group.section.value, section.value)) : undefined;
     if (existing) existing.sources.push(source);
-    else groups.push({ section, index, sources: [source] });
+    else groups.push({ section, sources: [source] });
   });
   return groups;
 }

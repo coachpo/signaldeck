@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createMemoryRouter, RouterProvider } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ThemeProvider } from "./components/theme-provider";
 import { router } from "./routes";
 import { stubInsecureContext } from "./test/insecure-context";
+import { packageFixture } from "./pages/platform/fixtures";
 
 Object.defineProperty(globalThis, "localStorage", {
   configurable: true,
@@ -90,6 +91,42 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("router", () => {
+  it("opens a saved package named new without reusing the new-workflow draft", async () => {
+    const definition = structuredClone(packageFixture.definition);
+    definition.metadata = { key: "new", name: "Saved document", description: "" };
+    const saved = { ...packageFixture, definition, key: "new", source: JSON.stringify(definition) };
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => Response.json(
+      url.endsWith("/workflow-packages/new") ? saved :
+        { items: url.endsWith("/workflow-packages") ? [saved] : [] },
+    )));
+    const draft = renderRoute("/workflow-packages/new");
+    fireEvent.change(await screen.findByLabelText("工作流集名称"), { target: { value: "Separate draft" } });
+    draft.unmount();
+    const catalog = renderRoute("/workflow-packages");
+    fireEvent.click(await screen.findByRole("link", { name: "编辑" }));
+    expect(await screen.findByLabelText("工作流集名称")).toHaveValue("Saved document");
+    catalog.unmount();
+    renderRoute("/workflow-packages/new");
+    expect(await screen.findByLabelText("工作流集名称")).toHaveValue("Separate draft");
+  });
+
+  it("opens a schedule whose creation identity matches the new-schedule path", async () => {
+    const saved = {
+      id: "new", name: "Saved timing", packageKey: "example", workflowKey: "main",
+      parameters: {}, cron: "0 9 * * *", timeZone: "UTC", overlapPolicy: "skip",
+      catchupWindowSeconds: 60, paused: true, revision: 1, syncedRevision: 1, syncStatus: "synced",
+    };
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => Response.json(
+      url.endsWith("/schedules/new") ? saved : url.endsWith("/preview")
+        ? { times: [], scope: "applied", paused: true, observedAt: "2026-09-10T00:00:00Z" }
+        : { items: url.endsWith("/schedules") ? [saved] : [] },
+    )));
+    renderRoute("/scheduled-tasks");
+    fireEvent.click(await screen.findByRole("link", { name: "查看 Saved timing" }));
+    expect(await screen.findByLabelText("安排名称")).toHaveValue("Saved timing");
+    expect(screen.getByRole("button", { name: "保存安排" })).toBeVisible();
+  });
+
   it.each([
     ["in a secure context", () => undefined],
     ["over plain HTTP without secure-context APIs", stubInsecureContext],

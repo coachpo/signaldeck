@@ -71,7 +71,7 @@ def resolve_agent_budgets(
 def effective_execution_options(spec: "ResolvedRunSpec") -> ExecutionOptions:
     """Copy the frozen effective limits when reusing or rerunning a Run."""
     budgets = spec.effective_agent_budgets or resolve_agent_budgets(
-        PackageDefinition.model_validate(spec.definition), spec.workflow_key, spec.execution_options
+        PackageDefinition.from_snapshot(spec.definition), spec.workflow_key, spec.execution_options
     )
     return ExecutionOptions(
         agent_budgets={

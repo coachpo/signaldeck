@@ -20,7 +20,7 @@ from app.domain.schedules import (
     ScheduleRecord,
     ScheduleTriggerReceipt,
 )
-from app.domain.schema_contract import validate_value
+from app.domain.schema_contract import encode_finite_json, json_equal, validate_value
 from app.infrastructure.core_artifacts import task_queue
 from app.infrastructure.schedule_preview import preview_calendar, preview_saved
 from app.infrastructure.schedule_store import ScheduleStore
@@ -95,6 +95,8 @@ async def create_schedule(payload: ScheduleCreationRequest, service: Service) ->
     # The store still rejects a reused identity carrying different settings.
     if payload.request_id is None or service.store.get(payload.request_id) is None:
         _validate_definition(definition)
+    else:
+        encode_finite_json(definition.parameters, "$.parameters")
     return await service.save(
         definition, payload.request_id, create_only=payload.request_id is not None
     )
@@ -134,9 +136,11 @@ async def update_schedule(
     if existing is None or existing.desired_deleted:
         raise ApplicationError("schedule_not_found", "Schedule is unavailable", status=404)
     # Timing/pause repair remains available when a referenced task was removed.
-    if any(
-        getattr(existing, field) != getattr(payload, field)
-        for field in ("package_key", "workflow_key", "parameters", "execution_options")
+    if (
+        existing.package_key != payload.package_key
+        or existing.workflow_key != payload.workflow_key
+        or not json_equal(existing.parameters, payload.parameters)
+        or existing.execution_options != payload.execution_options
     ):
         _validate_definition(payload)
     return await service.save(payload, schedule_id, update_only=True)

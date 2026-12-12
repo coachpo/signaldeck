@@ -1,5 +1,5 @@
-import { useMemo, useState } from "react";
-import { Link, useSearchParams } from "react-router";
+import { useEffect, useMemo, useState } from "react";
+import { Link, useNavigation, useSearchParams } from "react-router";
 import { useResultHistory, useRunResult } from "@/hooks/use-results";
 import { useTaskReuse } from "@/hooks/use-task-experience";
 import { useResultArtifactSelection } from "@/hooks/use-result-delivery";
@@ -13,10 +13,11 @@ import { confirmedContents, readableContent, type ConfirmedContent } from "./res
 import { compareText } from "./result-diff";
 import { resultStatusLabels, originLabels, contentStatusLabels } from "./result-labels";
 import type { RunResult } from "@/lib/types/result";
+import type { RunDetail } from "@/lib/types/workflow-platform";
 import { ResultFreshness } from "./result-freshness";
 import { usePlatformRun } from "@/hooks/use-workflow-platform";
 import { ResultSectionSources } from "./result-sections";
-import { recordedTime } from "./result-context";
+import { projectionState, recordedTime, withWriteWarning } from "./result-context";
 
 export function ResultComparePage() {
   const [search, setSearch] = useSearchParams();
@@ -72,29 +73,75 @@ function HistoryChoiceList({ onChoose }: { onChoose: (side: "left" | "right", id
     </>}
   </div>;
 }
+function useComparisonSelection(projected: RunResult | undefined, run: RunDetail | undefined, anchor: string | null) {
+  const result = projected && withWriteWarning(projected, run);
+  const contents = result ? confirmedContents(result, run) : [];
+  const options = contents.filter((item) => (!item.artifact || run) && readableContent(item));
+  const changing = result?.status === "queued" || result?.status === "running" ||
+    result?.contentStatus === "unknown" || result?.readUnknownEvidenceIds?.length;
+  // With mixed content the frozen workflow determines whether positions are
+  // trustworthy. Remember the first source, but don't select or publish it yet.
+  const [pending, setPending] = useState<{ anchor: string; source: string }>();
+  if (pending && pending.anchor !== anchor) setPending(undefined);
+  if (!pending && changing && !run && result?.attachments.length && anchor?.startsWith("section:")) {
+    const source = contents.flatMap((item) => item.sources ?? []).find((item) => `section:${item.index}` === anchor);
+    if (source) setPending({ anchor, source: source.id });
+  }
+  const observed = pending?.anchor === anchor ? pending.source : undefined;
+  const requested = anchor ? contents.find((item) =>
+    observed ? item.positions && item.aliases?.includes(observed) :
+    item.id === anchor || item.aliases?.includes(anchor) || item.positions?.includes(anchor),
+  ) : undefined;
+  const chosen = requested && options.includes(requested) ? requested : undefined;
+  // Existing links can name a position. Pin it to the observed source before
+  // further confirmations reorder it, even while its selectors are unavailable.
+  const position = anchor ? requested?.positions?.indexOf(anchor) ?? -1 : -1;
+  const pin = observed && requested ? observed : changing && position >= 0 ? requested?.aliases?.[position] ?? requested?.id : undefined;
+  const unverified = contents.some((item) => item.presentation?.unverified);
+  return { result, options, chosen, pin, unverified, projection: projectionState(result, run) };
+}
 function CompareResults({ leftId, rightId }: { leftId: string; rightId: string }) {
   const left = useRunResult(leftId), right = useRunResult(rightId);
   const leftRun = usePlatformRun(leftId), rightRun = usePlatformRun(rightId);
   const [search, setSearch] = useSearchParams();
+  const navigation = useNavigation();
   const leftArtifacts = useResultArtifactSelection(), rightArtifacts = useResultArtifactSelection();
-  const leftOptions = left.data ? confirmedContents(left.data, leftRun.data).filter((item) => !item.artifact || !!leftRun.data) : [];
-  const rightOptions = right.data ? confirmedContents(right.data, rightRun.data).filter((item) => !item.artifact || !!rightRun.data) : [];
-  const chosenLeft = leftOptions.find((item) => item.id === search.get("leftSection") || item.aliases?.includes(search.get("leftSection") ?? ""));
-  const chosenRight = rightOptions.find((item) => item.id === search.get("rightSection") || item.aliases?.includes(search.get("rightSection") ?? ""));
+  const leftSelection = useComparisonSelection(left.data, leftRun.data, search.get("leftSection"));
+  const rightSelection = useComparisonSelection(right.data, rightRun.data, search.get("rightSection"));
+  const { chosen: chosenLeft, pin: leftPin } = leftSelection;
+  const { chosen: chosenRight, pin: rightPin } = rightSelection;
+  useEffect(() => {
+    // Replacing the query would cancel an in-flight navigation away from here.
+    if (navigation.state !== "idle" || (!leftPin && !rightPin)) return;
+    const next = new URLSearchParams(search);
+    if (leftPin) next.set("leftSection", leftPin);
+    if (rightPin) next.set("rightSection", rightPin);
+    setSearch(next, { replace: true });
+  }, [leftPin, rightPin, search, setSearch, navigation.state]);
   const leftText = chosenLeft?.artifact ? leftArtifacts.loaded[chosenLeft.id] : chosenLeft?.text;
   const rightText = chosenRight?.artifact ? rightArtifacts.loaded[chosenRight.id] : chosenRight?.text;
   return <>
     <div className="grid min-w-0 gap-4 lg:grid-cols-2">
-      {([{ side: "left", label: "左侧", query: left, settings: leftRun, options: leftOptions, chosen: chosenLeft, artifacts: leftArtifacts, text: leftText },
-        { side: "right", label: "右侧", query: right, settings: rightRun, options: rightOptions, chosen: chosenRight, artifacts: rightArtifacts, text: rightText }] as const).map(({ side, label, query, settings, options, chosen, artifacts, text }) => <section key={side} className="flex min-w-0 flex-col gap-3 rounded border border-border p-4" aria-label={`${label}结果`}>
+      {([{ side: "left", label: "左侧", query: left, settings: leftRun, ...leftSelection, artifacts: leftArtifacts, text: leftText },
+        { side: "right", label: "右侧", query: right, settings: rightRun, ...rightSelection, artifacts: rightArtifacts, text: rightText }] as const).map(({ side, label, query, settings, result, options, chosen, unverified, projection, artifacts, text }) => <section key={side} className="flex min-w-0 flex-col gap-3 rounded border border-border p-4" aria-label={`${label}结果`}>
         <h2 className="font-semibold">{label}结果</h2>
         {query.isPending && <p>正在加载结果…</p>}
         <RequestError error={query.error} retry={() => void query.refetch()} />
-        {query.data && <>
-          <ComparisonIdentity result={query.data} />
+        {query.data && result && <>
+          <ComparisonIdentity result={result} />
+          {result.contentStatus !== query.data.contentStatus && (
+            <Button variant="outline" disabled={query.isFetching || settings.isFetching}
+              onClick={() => { void query.refetch(); void settings.refetch(); }}>
+              重新核对{label}保存状态
+            </Button>
+          )}
+          {projection === "outdated" && !query.error && <Button variant="outline" disabled={query.isFetching} onClick={() => void query.refetch()}>重新核对{label}结果</Button>}
           {!!query.data.attachments.length && settings.isPending && <p>正在准备附件内容…</p>}
           <RequestError error={settings.error} retry={() => void settings.refetch()} />
-          {options.filter(readableContent).length ? <ChoiceField label={`${label}确认内容`} value={chosen?.id ?? ""} options={options.filter(readableContent).map((item) => ({ value: item.id, label: `${item.label}${item.artifact ? ` · 附件 ${item.artifact.sizeBytes} 字节` : ""}` }))} onChange={(value) => setSearch((previous) => { const next = new URLSearchParams(previous); next.set(`${side}Section`, value); return next; })} /> : <p>此运行没有可比较的确认正文。请打开原结果查看状态、附件或执行过程。</p>}
+          {settings.data && unverified && !settings.error && <Button variant="outline" disabled={settings.isFetching} onClick={() => void settings.refetch()}>重新核对{label}附件来源</Button>}
+          {options.length ? <ChoiceField label={`${label}确认内容`} value={chosen?.id ?? ""} options={options.map((item) => ({ value: item.id, label: `${item.label}${item.artifact ? ` · 附件 ${item.artifact.sizeBytes} 字节` : ""}` }))} onChange={(value) => setSearch((previous) => { const next = new URLSearchParams(previous); next.set(`${side}Section`, value); return next; })} /> :
+            projection === "current" && (!query.data.attachments.length || (settings.data && !unverified)) && <p>此运行没有可比较的确认正文。请打开原结果查看状态、附件或执行过程。</p>}
+          {!chosen && options.length > 0 && !settings.isPending && search.has(`${side}Section`) && <p role="status">原先选择的内容暂时无法读取。请重新选择或查看原结果。</p>}
           {!!query.data.deferredSections?.length && <p>部分内容保存在附件中，请选择附件读取原文。</p>}
           {chosen?.artifact && text === undefined && <Button variant="outline" disabled={artifacts.pending.includes(chosen.id)} onClick={() => void artifacts.read(chosen)}>{artifacts.pending.includes(chosen.id) ? "正在读取…" : `读取${label}所选附件`}</Button>}
           {chosen && artifacts.errors[chosen.id] && <p role="alert">{artifacts.errors[chosen.id]}</p>}

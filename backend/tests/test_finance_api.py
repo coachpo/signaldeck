@@ -1155,6 +1155,42 @@ def test_report_placeholder_dynamic_selectors(client: TestClient) -> None:
     assert f"ExactNameReportName: {compiled_aapl['name']}" in compiled
 
 
+def test_optional_ticker_does_not_select_an_unrelated_report(client: TestClient) -> None:
+    prior = client.post(
+        "/api/reports",
+        json={
+            "name": "Previous research",
+            "content": "Other company",
+            "metadata": {"analysis": {"ticker": "EXM", "reviewType": "weekly_review"}},
+        },
+    )
+    assert prior.status_code == 201
+    content = (
+        "<!-- input: company | Company | optional -->"
+        "Before{{reports.latest(inputs.company).content}}After"
+    )
+    template = create_template(client, content=content)
+    preview = client.post("/api/templates/compile", json={"content": content})
+    assert preview.json()["compiled"] == "BeforeAfter"
+    selected = client.post(
+        f"/api/templates/{template['id']}/compile", json={"inputs": {"company": "exm"}}
+    )
+    assert selected.json()["compiled"] == "BeforeOther companyAfter"
+    request = {
+        "inputs": {"company": "   "},
+        "expectedContent": content,
+        "expectedCompiled": selected.json()["compiled"],
+    }
+    url = f"/api/reports/compile/{template['id']}"
+    stale = client.post(url, json=request)
+    assert stale.status_code == 409 and stale.json()["code"] == "preview_changed"
+    assert len(client.get("/api/reports").json()) == 1
+    saved = client.post(url, json={**request, "expectedCompiled": preview.json()["compiled"]})
+    assert saved.status_code == 201
+    downloaded = client.get(f"/api/reports/{saved.json()['slug']}/download")
+    assert downloaded.status_code == 200 and downloaded.text == "BeforeAfter"
+
+
 def test_report_placeholder_dynamic_selector_cycle_detection(
     client: TestClient,
 ) -> None:

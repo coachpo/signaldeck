@@ -27,6 +27,12 @@ const sectionKinds = [
   { value: "link", label: "查看服务中的结果" },
 ];
 
+function moveUp<T>(items: readonly T[], index: number) {
+  const moved = [...items];
+  [moved[index - 1], moved[index]] = [moved[index], moved[index - 1]];
+  return moved;
+}
+
 function ContentRequirement({ reference, sources, types }: { reference: string; sources: MappingSource[]; types: string[] }) {
   const source = sourceForReference(sources, reference);
   const schema = source && sourceSchema(source, reference);
@@ -127,21 +133,28 @@ export function PresentationEditor({ value, onChange, inputSources, outputSource
               options={[{ value: "text", label: "单行文字" }, { value: "textarea", label: "多行文字" }]} />
             <TextField label={`填写提示 ${index + 1} · 提示示例`} value={hint.placeholder ?? ""}
               onChange={(placeholder) => edit({ inputHints: hints.map((item, at) => at === index ? { ...item, placeholder } : item) })} />
-            <Button type="button" variant="outline" aria-label={`移除填写提示 ${index + 1}`}
-              onClick={() => edit({ inputHints: hints.filter((_, at) => at !== index) })}>移除提示</Button>
+            <div className="flex flex-wrap gap-2">
+              <Button type="button" variant="outline" disabled={index === 0} aria-label={`填写提示 ${index + 1} 上移`}
+                onClick={() => edit({ inputHints: moveUp(hints, index) })}>上移</Button>
+              <Button type="button" variant="outline" aria-label={`移除填写提示 ${index + 1}`}
+                onClick={() => edit({ inputHints: hints.filter((_, at) => at !== index) })}>移除提示</Button>
+            </div>
           </div>)}
           <Button type="button" variant="outline" disabled={!nextHint} onClick={() => {
             if (nextHint) edit({ inputHints: [...hints, { ref: nextHint, control: "text" }] });
           }}>添加填写提示</Button>
         </Field>
         <Field label="结果内容">
-          {!sections.length && <p className="text-sm text-muted-foreground">结果将按原有信息展示。添加分节可以安排阅读顺序。</p>}
+          {!sections.length && <p className="text-sm text-muted-foreground" role="status">
+            {value === undefined
+              ? "结果将按原有信息展示。添加分节可以安排阅读顺序。"
+              : "尚未选择要展示的结果。请添加结果分节，或恢复默认填写与阅读方式。"}
+          </p>}
           {sections.map((section, index) => <div key={index} className="flex flex-col gap-3 border-l border-border pl-3">
             <SectionEditor value={section} number={index + 1} sources={outputSources} tools={tools} onChange={(next) => updateSection(index, next)} />
             <div className="flex flex-wrap gap-2">
-              <Button type="button" variant="outline" disabled={index === 0} aria-label={`结果分节 ${index + 1} 上移`} onClick={() => {
-                const moved = [...sections]; [moved[index - 1], moved[index]] = [moved[index], moved[index - 1]]; edit({ sections: moved });
-              }}>上移</Button>
+              <Button type="button" variant="outline" disabled={index === 0} aria-label={`结果分节 ${index + 1} 上移`}
+                onClick={() => edit({ sections: moveUp(sections, index) })}>上移</Button>
               <Button type="button" variant="outline" aria-label={`移除结果分节 ${index + 1}`} onClick={() => edit({ sections: sections.filter((_, at) => at !== index) })}>移除分节</Button>
             </div>
           </div>)}

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -11,17 +13,26 @@ from mcp import types
 from mcp.server.lowlevel import Server
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 
+from app.application.tool_cache import ToolCacheStore, read_cache_key
 from app.application.tool_gateway import ToolGateway
 from app.domain.schema_contract import materialize_schema
 from app.domain.tool_contracts import (
     PluginRelease,
+    ToolCacheProvenance,
     ToolCatalog,
     ToolDefinition,
     ToolInvocationContext,
+    ToolReadCachePolicy,
     ToolResult,
     tool_contract_digest,
 )
-from app.infrastructure.mcp_transport import RELEASE_META, EmptySecretResolver, McpToolTransport
+from app.infrastructure.mcp_transport import (
+    CONTEXT_META,
+    OPERATION_QUERY_TOOL,
+    RELEASE_META,
+    EmptySecretResolver,
+    McpToolTransport,
+)
 
 SCHEMA = {"type": "object", "properties": {"value": {"type": "integer"}}, "required": ["value"]}
 
@@ -211,6 +222,110 @@ def test_confirmed_results_reused_only_for_same_operation_identity():
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize(
+    ("before", "after", "same"),
+    [(False, 0, False), (10**23, 1e23, True), (10**23 - 1, 1e23, False)],
+)
+def test_confirmed_result_requires_the_same_json_resource_scope(before, after, same):
+    async def scenario():
+        definition = tool(resource_requirements=("area",))
+        transport = Transport([ToolResult(status="succeeded", output={"value": 2})])
+        gateway = ToolGateway(ToolCatalog((release(definition),)), transport, Evidence())
+        binding = {"pluginId": definition.owner_plugin_id, "scope": {"selected": before}}
+        invocation = context(
+            definition, resource_grants=("area",), resource_bindings={"area": binding}
+        )
+        assert (await gateway.call(definition.tool_id, {"value": 1}, invocation)).output == {
+            "value": 2
+        }
+        changed = invocation.model_copy(deep=True)
+        changed.resource_bindings["area"]["scope"]["selected"] = after
+        replay = await gateway.call(definition.tool_id, {"value": 1}, changed)
+        if same:
+            assert replay.status == "succeeded" and replay.output == {"value": 2}
+        else:
+            assert replay.code == "operation_identity_conflict" and replay.output is None
+        assert transport.calls == 1
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("cached", "fresh", "expected"),
+    [
+        (0.7, 0.9, "hit"),
+        # A previous Core accepted this cached output by binary float division.
+        (0.7000000000000001, 0.7, "refreshed"),
+        (0.7000000000000001, 0.31, "rejected"),
+    ],
+)
+def test_read_cache_checks_the_current_output_contract(cached, fresh, expected):
+    async def scenario():
+        definition = tool().model_copy(deep=True)
+        definition.output_schema["properties"]["value"] = {"type": "number", "multipleOf": 0.1}
+        plugin = release(definition)
+        invocation = context(definition, cache_policy=ToolReadCachePolicy(ttl_seconds=60))
+        arguments = {"value": 1}
+        key = read_cache_key(plugin, definition, arguments, invocation)
+        cache = AsyncMock(spec=ToolCacheStore)
+        prior = ToolResult(
+            status="succeeded",
+            output={"value": cached},
+            cache_provenance=ToolCacheProvenance(
+                hit=True,
+                source_run_id="previous",
+                source_operation_id="previous-read",
+                fetched_at=datetime.now(UTC),
+                expires_at=invocation.deadline,
+                cache_key=key,
+            ),
+        )
+        cache.get.return_value = prior
+        transport = Transport([ToolResult(status="succeeded", output={"value": fresh})])
+        transport.verify_release = AsyncMock(return_value=ToolResult(status="succeeded"))
+        evidence = Evidence()
+        gateway = ToolGateway(ToolCatalog((plugin,)), transport, evidence, cache=cache)
+
+        result = await gateway.call(definition.tool_id, arguments, invocation)
+
+        assert prior.output == {"value": cached} and prior.cache_provenance.hit
+        assert (await evidence.get_operation(invocation.operation_id)).result == result
+        if expected == "hit":
+            assert result == prior and transport.calls == 0
+            transport.verify_release.assert_awaited_once()
+            cache.put.assert_not_awaited()
+        elif expected == "refreshed":
+            assert result.status == "succeeded" and result.output == {"value": fresh}
+            assert not result.cache_provenance.hit and transport.calls == 1
+            assert result.cache_provenance.source_run_id == invocation.run_id
+            assert result.cache_provenance.source_operation_id == invocation.operation_id
+            cache.put.assert_awaited_once_with(key, invocation.operation_id)
+        else:
+            assert result.status == "failed" and result.code == "invalid_tool_output"
+            assert result.output is None and transport.calls == 1
+            cache.put.assert_not_awaited()
+
+    asyncio.run(scenario())
+
+
+def test_read_cache_integrity_error_does_not_dispatch_another_request():
+    async def scenario():
+        definition = tool()
+        invocation = context(definition, cache_policy=ToolReadCachePolicy(ttl_seconds=60))
+        cache = AsyncMock(spec=ToolCacheStore)
+        cache.get.side_effect = ValueError("Cache source policy or identity differs")
+        transport = Transport([])
+        gateway = ToolGateway(
+            ToolCatalog((release(definition),)), transport, Evidence(), cache=cache
+        )
+        with pytest.raises(ValueError, match="Cache source policy or identity differs"):
+            await gateway.call(definition.tool_id, {"value": 1}, invocation)
+        assert transport.calls == 0
+        cache.put.assert_not_awaited()
+
+    asyncio.run(scenario())
+
+
 def test_write_response_lost_queries_before_any_retry_and_preserves_unknown():
     async def scenario():
         definition = tool("write", max_attempts=3)
@@ -257,33 +372,43 @@ def test_output_validation_and_deadline_are_enforced():
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("changed_release", [False, True])
-def test_real_mcp_streamable_http_release_and_schema_verification(changed_release):
+def advertised_catalog(frozen, change=None):
+    (definition,) = frozen.tools
+    schemas = {
+        "inputSchema": materialize_schema(definition.input_schema),
+        "outputSchema": materialize_schema(definition.output_schema),
+    }
+    if change in schemas:
+        schemas[change]["properties"]["optional"]["const"] = False
+    return types.ListToolsResult(
+        tools=[types.Tool(name=definition.tool_id, **schemas)],
+        _meta={
+            RELEASE_META: {
+                "pluginId": frozen.plugin_id,
+                "releaseId": "v2" if change == "release" else frozen.release_id,
+                "artifactDigest": frozen.artifact_digest,
+                "contractDigest": frozen.contract_digest,
+            }
+        },
+    )
+
+
+@pytest.mark.parametrize("change", [None, "release", "inputSchema", "outputSchema"])
+def test_real_mcp_streamable_http_release_and_schema_verification(change):
     async def scenario():
-        definition = tool()
+        definition = tool().model_copy(deep=True)
+        if change in {"inputSchema", "outputSchema"}:
+            schema = (
+                definition.input_schema if change == "inputSchema" else definition.output_schema
+            )
+            schema["properties"]["optional"] = {"type": "integer", "const": 0}
         frozen = release(definition)
         server = Server("probe", version="v1")
         seen = []
 
         @server.list_tools()
         async def list_tools(request: types.ListToolsRequest) -> types.ListToolsResult:
-            return types.ListToolsResult(
-                tools=[
-                    types.Tool(
-                        name=definition.tool_id,
-                        inputSchema=materialize_schema(definition.input_schema),
-                        outputSchema=materialize_schema(definition.output_schema),
-                    )
-                ],
-                _meta={
-                    RELEASE_META: {
-                        "pluginId": frozen.plugin_id,
-                        "releaseId": "v2" if changed_release else frozen.release_id,
-                        "artifactDigest": frozen.artifact_digest,
-                        "contractDigest": frozen.contract_digest,
-                    }
-                },
-            )
+            return advertised_catalog(frozen, change)
 
         @server.call_tool()
         async def call_tool(name: str, arguments: dict[str, Any]):
@@ -296,13 +421,166 @@ def test_real_mcp_streamable_http_release_and_schema_verification(changed_releas
                 EmptySecretResolver(), httpx.ASGITransport(app=manager.handle_request)
             )
             outcome = await transport.execute(frozen, definition, {"value": 2}, context(definition))
-        if changed_release:
+        if change is not None:
             assert outcome.code == "plugin_release_unavailable"
             assert not seen
         else:
             assert outcome.status == "succeeded", outcome
             assert outcome.output == {"value": 3}
             assert seen[0]["signaldeck/context"]["operationId"] == "operation-1"
+
+    asyncio.run(scenario())
+
+
+def raw_number_transport(frozen, catalog, call, token):
+    async def respond(request):
+        if request.method != "POST":
+            return httpx.Response(405)
+        message = json.loads(request.content)
+        if "id" not in message:
+            return httpx.Response(202)
+        if message["method"] == "initialize":
+            result = {
+                "protocolVersion": frozen.protocol_version,
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "probe", "version": "v1"},
+            }
+        elif message["method"] == "tools/list":
+            result = catalog
+        elif message["method"] == "tools/call":
+            result = call(message["params"])
+        else:
+            pytest.fail("Unexpected MCP method")
+        # Supply raw JSON: serializing an already overflowed float can produce null.
+        body = json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result})
+        return httpx.Response(
+            200,
+            headers={"content-type": "application/json"},
+            content=body.replace('"wire_number"', token),
+        )
+
+    return McpToolTransport(EmptySecretResolver(), httpx.MockTransport(respond))
+
+
+@pytest.mark.parametrize("field", ["inputSchema", "outputSchema"])
+@pytest.mark.parametrize("wire_const", ["null", "1e309", "-1e309"])
+def test_overflowing_catalog_cannot_match_frozen_null(field, wire_const):
+    async def scenario():
+        definition = tool("write").model_copy(deep=True)
+        for schema in (definition.input_schema, definition.output_schema):
+            schema["properties"]["marker"] = {"type": "null", "const": None}
+        frozen = release(definition)
+        catalog = advertised_catalog(frozen).model_dump(by_alias=True, exclude_none=True)
+        catalog["tools"][0][field]["properties"]["marker"]["const"] = "wire_number"
+        calls = []
+
+        def call(params):
+            calls.append(params["arguments"])
+            return {"content": [], "structuredContent": {"value": 3, "marker": None}}
+
+        transport = raw_number_transport(frozen, catalog, call, wire_const)
+        invocation = context(definition)
+        verified = await transport.verify_release(frozen, definition, invocation)
+        arguments = {"value": 2, "marker": None}
+        result = await transport.execute(frozen, definition, arguments, invocation)
+        if wire_const == "null":
+            assert verified.status == result.status == "succeeded"
+            assert result.output == {"value": 3, "marker": None}
+            assert calls == [arguments]
+        else:
+            assert not calls
+            assert verified.code == result.code == "plugin_release_unavailable"
+            assert result.status == "failed" and result.output is None
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("status", "token"),
+    [
+        ("not_found", None),
+        ("not_found", "1e309"),
+        ("not_found", "-1e309"),
+        ("not_found", "NaN"),
+        ("unknown", "1e309"),
+        ("failed", "1e309"),
+    ],
+)
+def test_external_operation_receipt_must_be_finite_before_retrying_write(status, token):
+    async def scenario():
+        definition = tool("write", max_attempts=2)
+        frozen = release(definition, supports_operation_query=True)
+        catalog = advertised_catalog(frozen).model_dump(by_alias=True, exclude_none=True)
+        catalog["tools"].append({"name": OPERATION_QUERY_TOOL, "inputSchema": {"type": "object"}})
+        invocation = context(definition)
+        calls = []
+
+        def call(params):
+            calls.append((params["name"], params["_meta"][CONTEXT_META]["operationId"]))
+            if params["name"] == OPERATION_QUERY_TOOL:
+                receipt = {"status": status}
+                if token is not None:
+                    receipt["output"] = {"entries": ["wire_number"]}
+                return {"content": [], "structuredContent": receipt}
+            if len(calls) == 1:
+                return {"content": [], "isError": True}
+            return {"content": [], "structuredContent": {"value": 3}}
+
+        transport = raw_number_transport(frozen, catalog, call, token or "null")
+        evidence = Evidence()
+        gateway = ToolGateway(ToolCatalog((frozen,)), transport, evidence)
+        result = await gateway.call(definition.tool_id, {"value": 2}, invocation)
+        assert (await evidence.get_operation(invocation.operation_id)).result == result
+        write = (definition.tool_id, invocation.operation_id)
+        lookup = (OPERATION_QUERY_TOOL, invocation.operation_id)
+        if token is None:
+            assert calls == [write, lookup, write]
+            assert result.status == "succeeded" and result.output == {"value": 3}
+        else:
+            assert calls == [write, lookup]
+            assert result.status == "unknown" and result.output is None
+            attempt = evidence.attempts[-1][2]
+            assert attempt.status == "unknown" and attempt.output is None
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("output", "accepted"),
+    [
+        ({"value": 0.3}, True),
+        ({"value": 0.31}, False),
+        ({"value": 1e20}, False),
+        ({"value": 0.3, "unexpected": True}, False),
+        ({"value": False}, False),
+        ({}, False),
+    ],
+)
+def test_transport_enforces_the_frozen_decimal_step_on_an_external_result(output, accepted):
+    async def scenario():
+        definition = tool().model_copy(deep=True)
+        definition.output_schema["properties"]["value"] = {"type": "number", "multipleOf": 0.3}
+        frozen = release(definition)
+        server = Server("decimal-probe", version="v1")
+
+        @server.list_tools()
+        async def list_tools(request: types.ListToolsRequest) -> types.ListToolsResult:
+            return advertised_catalog(frozen)
+
+        @server.call_tool()
+        async def call_tool(name: str, arguments: dict[str, Any]):
+            return types.CallToolResult(content=[], structuredContent=output)
+
+        manager = StreamableHTTPSessionManager(server, json_response=True, stateless=True)
+        async with manager.run():
+            transport = McpToolTransport(
+                EmptySecretResolver(), httpx.ASGITransport(app=manager.handle_request)
+            )
+            result = await transport.execute(frozen, definition, {"value": 2}, context(definition))
+        if accepted:
+            assert result.status == "succeeded" and result.output == output
+        else:
+            assert result.status == "unknown" and result.output is None
 
     asyncio.run(scenario())
 

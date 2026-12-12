@@ -1,9 +1,12 @@
 import { useState } from "react";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import type { WorkflowPresentation } from "@/lib/types/workflow-platform";
 import type { MappingSource } from "@/lib/platform-authoring/mapping-sources";
+import { initialPackageSource, parseDefinition, updateSource } from "@/lib/platform-authoring/package-source";
+import { LaunchInputs } from "./launch-inputs";
 import { PresentationEditor } from "./package-presentation";
+import { PackageStructure } from "./package-structure";
 
 const inputSources: MappingSource[] = [{ value: "workflow.input", label: "任务填写内容", schema: { type: "object", properties: {
   subject: { type: "string", title: "主题" }, question: { type: "string", title: "问题" },
@@ -37,6 +40,23 @@ describe("result reading editor", () => {
     expect(changed.mock.lastCall?.[0]).toEqual({ version: "signaldeck.presentation/1", title: { kind: "static", text: "研究结论" } });
   });
 
+  it("only promises default results while the presentation is absent", () => {
+    const changed = editPresentation();
+    expect(screen.getByText(/结果将按原有信息展示/)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "添加填写提示" }));
+    expect(screen.queryByText(/结果将按原有信息展示/)).not.toBeInTheDocument();
+    expect(screen.getByText(/尚未选择要展示的结果/)).toBeVisible();
+    expect(changed.mock.lastCall?.[0]).not.toHaveProperty("sections");
+    fireEvent.click(screen.getByRole("button", { name: "添加结果分节" }));
+    expect(screen.queryByText(/尚未选择要展示的结果/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "移除结果分节 1" }));
+    expect(screen.getByText(/尚未选择要展示的结果/)).toBeVisible();
+    expect(changed.mock.lastCall?.[0].sections).toEqual([]);
+    fireEvent.click(screen.getByRole("button", { name: "恢复默认填写与阅读方式" }));
+    expect(changed).toHaveBeenLastCalledWith(undefined);
+    expect(screen.getByText(/结果将按原有信息展示/)).toBeVisible();
+  });
+
   it("changes a title without rewriting placeholders, section declarations or omitted options", () => {
     const initial: WorkflowPresentation = {
       version: "signaldeck.presentation/1", title: { kind: "static", text: "原名称" },
@@ -61,6 +81,38 @@ describe("result reading editor", () => {
     select("结果名称", "使用填写的信息");
     select("结果名称内容 · 内容 1", "问题");
     expect(changed.mock.lastCall?.[0].title).toEqual({ kind: "input", ref: "workflow.input.question" });
+  });
+
+  it("moves an entire hint into the new task field order without changing submitted values", () => {
+    const first = { ref: "workflow.input.subject", control: "text" as const };
+    const next = { ref: "workflow.input.question", control: "textarea" as const, placeholder: "保留提示" };
+    const initial: WorkflowPresentation = {
+      version: "signaldeck.presentation/1", inputHints: [first, next],
+      title: { kind: "input", ref: first.ref },
+      sections: [{ kind: "markdown", ref: "workflow.output", label: "正文" }],
+    };
+    let source = updateSource(initialPackageSource, ["agents", "assistant", "inputSchema"], inputSources[0].schema);
+    source = updateSource(source, ["workflows", "main", "inputSchema"], inputSources[0].schema);
+    source = updateSource(source, ["workflows", "main", "presentation"], initial);
+    const changed = vi.fn<(source: string) => void>();
+    render(<PackageStructure selected={["workflows", "main"]} source={source} onChange={changed} />);
+    expect(screen.getByRole("button", { name: "填写提示 1 上移" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "填写提示 2 上移" }));
+    const workflow = parseDefinition(changed.mock.lastCall![0]).workflows.main;
+    expect(workflow.presentation).toEqual({ ...initial, inputHints: [next, first] });
+    expect(workflow.inputSchema).toEqual(inputSources[0].schema);
+    const update = vi.fn();
+    const form = render(
+      <LaunchInputs schema={workflow.inputSchema} inputHints={workflow.presentation?.inputHints}
+        value={{ subject: "原主题", question: "原问题" }} onChange={update} onDirtyChange={vi.fn()} />,
+    );
+    const controls = within(form.container).getAllByRole("textbox");
+    expect(controls.map((control) => control.getAttribute("aria-label"))).toEqual(["问题", "主题"]);
+    expect(controls[0].tagName).toBe("TEXTAREA");
+    expect(controls[0]).toHaveAttribute("placeholder", "保留提示");
+    expect(update).not.toHaveBeenCalled();
+    fireEvent.change(controls[0], { target: { value: "修改\n问题" } });
+    expect(update).toHaveBeenCalledWith({ subject: "原主题", question: "修改\n问题" });
   });
 
   it("preserves unknown saved service links while another section changes", () => {

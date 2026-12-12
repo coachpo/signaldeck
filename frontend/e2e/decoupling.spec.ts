@@ -57,6 +57,75 @@ async function readRun(request: APIRequestContext, id: string) {
   return response.json();
 }
 
+test("an older preset can explicitly complete required empty input after hint reordering", async ({ page, request }) => {
+  const { key, pkg } = await seed(request);
+  const parameters = { summary: "Original summary" };
+  const presetResponse = await request.post(`${apiBase}/task-presets`, {
+    data: { name: "Original settings", packageKey: key, workflowKey: "main", packageHash: pkg.packageHash, parameters },
+  });
+  expect(presetResponse.ok(), await presetResponse.text()).toBeTruthy();
+  const preset = await presetResponse.json();
+  const workflow = pkg.definition.workflows.main;
+  workflow.inputSchema = {
+    type: "object", required: ["summary", "remarks", "options", "step"],
+    properties: {
+      summary: { type: "string", title: "摘要" },
+      remarks: { type: "string", title: "补充说明", minLength: 1 },
+      options: { type: "object", title: "附加选项", properties: {} },
+      step: { type: "number", title: "步长", multipleOf: 0.1, "x-signaldeck-schema": "signaldeck.schema/2", default: 0.3 },
+    },
+  };
+  workflow.nodes.first.inputMapping = { object: { summary: { ref: "workflow.input.summary" } } };
+  const summary = { ref: "workflow.input.summary", control: "text" };
+  const remarks = { ref: "workflow.input.remarks", control: "textarea", placeholder: "填写补充说明" };
+  workflow.presentation = {
+    version: "signaldeck.presentation/1", inputHints: [summary, remarks],
+    sections: [{ kind: "markdown", ref: "workflow.output.summary", label: "核对结果" }],
+  };
+  const updated = await request.patch(`${apiBase}/workflow-packages/${key}`, {
+    data: { manifestSource: stringify(pkg.definition, { aliasDuplicateObjects: false }) },
+  });
+  expect(updated.ok(), await updated.text()).toBeTruthy();
+  await page.goto(`/workflow-packages/${key}`);
+  await page.getByRole("button", { name: "Main workflow", exact: true }).click();
+  await page.getByRole("button", { name: "填写提示 2 上移" }).click();
+  const saving = page.waitForResponse((response) =>
+    response.request().method() === "PATCH" && response.url() === `${apiBase}/workflow-packages/${key}`,
+  );
+  await page.getByRole("button", { name: "保存工作流", exact: true }).click();
+  const saved = await saving;
+  expect(saved.ok(), await saved.text()).toBeTruthy();
+  const revision = await saved.json();
+  expect(revision.definition.workflows.main.presentation.inputHints).toEqual([remarks, summary]);
+
+  await page.goto(`/tasks/new?presetId=${preset.id}`);
+  const notes = page.getByPlaceholder("填写补充说明");
+  await expect(notes).toBeVisible();
+  expect(await notes.evaluate((el) => el.tagName)).toBe("TEXTAREA");
+  await expect(page.getByLabel("摘要", { exact: true })).toHaveValue(parameters.summary);
+  expect(await page.getByRole("textbox").first().getAttribute("placeholder")).toBe("填写补充说明");
+  await notes.fill("Checked");
+  const step = page.getByLabel("步长", { exact: true });
+  await expect(step).toHaveValue("");
+  await step.fill("0.7");
+  const start = page.getByRole("button", { name: "开始任务", exact: true });
+  await expect(start).toBeDisabled();
+  await page.getByRole("button", { name: "将附加选项设为空字段组" }).click();
+  await expect(page.getByRole("region", { name: "本次有效设置" })).toBeVisible();
+  await start.click();
+  await expect(page).toHaveURL(/\/runs\/[^/?]+$/);
+  const id = new URL(page.url()).pathname.split("/").at(-1)!;
+  await expect.poll(async () => (await readRun(request, id)).status, { timeout: 60_000 }).toBe("succeeded");
+  const run = await readRun(request, id);
+  expect(run.spec.packageHash).toBe(revision.packageHash);
+  expect(run.spec.parameters).toEqual({ ...parameters, remarks: "Checked", step: 0.7, options: {} });
+  await expect(page.getByRole("region", { name: "核对结果" })).toContainText(run.output.summary);
+  await page.getByText("本次输入", { exact: true }).click();
+  await expect(page.getByText("空字段组", { exact: true })).toBeVisible();
+  const original = await request.get(`${apiBase}/task-presets/${preset.id}`);
+  expect(await original.json()).toMatchObject({ parameters, packageHash: preset.packageHash, needsRevalidation: true });
+});
+
 for (const renamed of [false, true]) {
   test(`D01-D04/D06: imported ${renamed ? "renamed" : "business-name collision"} fields drive ordinary form and frozen result`, async ({ page, request }) => {
     test.setTimeout(150_000);

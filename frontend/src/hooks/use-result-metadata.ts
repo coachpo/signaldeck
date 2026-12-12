@@ -24,12 +24,20 @@ export function usePatchResultMetadata(runId: string) {
     },
   });
 }
+function attentionKey(query: string) {
+  return queryKeys.platform.attention.list(Object.fromEntries(new URLSearchParams(query)));
+}
 export function useAttention(query: string) {
   return useQuery({
-    queryKey: queryKeys.platform.attention.list(Object.fromEntries(new URLSearchParams(query))),
+    queryKey: attentionKey(query),
     queryFn: () => attentionApi.list(query),
     refetchInterval: 15_000,
   });
+}
+export function useInvalidateAttention() {
+  const client = useQueryClient();
+  return (query: string) =>
+    client.invalidateQueries({ queryKey: attentionKey(query), exact: true, refetchType: "none" });
 }
 export function useMarkAttention() {
   const client = useQueryClient();

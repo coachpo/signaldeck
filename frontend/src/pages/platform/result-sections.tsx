@@ -14,10 +14,10 @@ export function DeclaredResultSections({ sections, search, run }: {
   run?: RunDetail;
 }) {
   const pluginNavigationUrl = usePluginNavigationUrl();
-  return groupResultSections(sections, run).map(({ section, index, sources }) => {
+  return groupResultSections(sections, run).map(({ section, sources }) => {
     const href = pluginNavigationUrl(section.href);
     return (
-      <section key={index} className="rounded border border-border bg-card p-4" aria-label={section.label}>
+      <section key={sources[0].id} className="rounded border border-border bg-card p-4" aria-label={section.label}>
         {section.kind === "receipt" ? (
           <><h2 className="mb-3 font-semibold">{section.label}</h2><p>此项保存已确认。</p></>
         ) : <>
@@ -46,6 +46,6 @@ export function DeclaredResultSections({ sections, search, run }: {
 export function ResultSectionSources({ sources, runId, search }: { sources: SectionSource[]; runId?: string; search: URLSearchParams }) {
   return <div className="mt-3 flex flex-col gap-2 text-sm" aria-label="内容来源">
     <p className="font-medium">内容来源</p>
-    {sources.map((source) => source.evidenceId ? <Link key={source.index} className="underline" to={`${runId ? `/runs/${encodeURIComponent(runId)}` : ""}?${runSearch(search, { tab: "evidence", target: source.evidenceId })}`}>查看{source.label}</Link> : <p key={source.index} className="text-muted-foreground">{source.label}</p>)}
+    {sources.map((source) => source.evidenceId ? <Link key={source.id} className="underline" to={`${runId ? `/runs/${encodeURIComponent(runId)}` : ""}?${runSearch(search, { tab: "evidence", target: source.evidenceId })}`}>查看{source.label}</Link> : <p key={source.id} className="text-muted-foreground">{source.label}</p>)}
   </div>;
 }

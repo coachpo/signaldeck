@@ -1,3 +1,4 @@
+import { isMap, parseDocument } from "yaml";
 import {
   requestPlatform,
   requestPlatformText,
@@ -19,6 +20,48 @@ import type {
   ValidationResult,
   WorkflowPackage,
 } from "@/lib/types/workflow-platform";
+
+/** The preview and submission always refer to the same validated JSON object. */
+export class PluginInstallation {
+  readonly release: PluginRelease;
+  readonly #releaseJson: string;
+
+  constructor(text: string) {
+    // JSON.parse enforces JSON syntax. Use the document tree only for unique
+    // keys and source offsets, never to reinterpret numbers in the contract.
+    const parsed = JSON.parse(text);
+    // A bare CR is legal JSON whitespace. Normalize it only for the parser,
+    // keeping offsets identical to the validated source used for submission.
+    const document = parseDocument(text.replaceAll("\r", " "), { schema: "json", uniqueKeys: true });
+    if (document.errors.length || !isMap(document.contents)) throw new Error();
+    const node = Object.hasOwn(parsed, "release")
+      ? document.get("release", true)
+      : document.contents;
+    if (!isMap(node) || !node.range) throw new Error();
+    this.#releaseJson = text.slice(node.range[0], node.range[1]);
+    const value = JSON.parse(this.#releaseJson);
+    if (
+      !Array.isArray(value.tools) ||
+      !value.tools.every((tool: unknown) => tool && typeof tool === "object" && !Array.isArray(tool)) ||
+      !value.configSchema || typeof value.configSchema !== "object" || Array.isArray(value.configSchema) ||
+      !["pluginId", "releaseId", "endpoint", "artifactDigest", "contractDigest", "protocolVersion"]
+        .every((key) => typeof value[key] === "string" && value[key])
+    ) throw new Error();
+    const endpoint = new URL(value.endpoint);
+    if (!["http:", "https:"].includes(endpoint.protocol) || endpoint.username ||
+      endpoint.password || endpoint.search || endpoint.hash) throw new Error();
+    this.release = value;
+  }
+
+  registrationBody() {
+    // Only the release object crosses the boundary. An installation file
+    // cannot opt into activation or supply other request fields.
+    return new Blob(['{"release":', this.#releaseJson, ',"enabled":false}'], {
+      type: "application/json",
+    });
+  }
+}
+
 export const workflowPlatformApi = {
   packages: () =>
     requestPlatform<{ items: WorkflowPackage[] }>("/workflow-packages"),
@@ -70,10 +113,10 @@ export const workflowPlatformApi = {
       },
     }),
   plugins: () => requestPlatform<{ items: Plugin[] }>("/plugins"),
-  savePlugin: (release: PluginRelease, enabled: boolean) =>
+  savePlugin: (installation: PluginInstallation) =>
     requestPlatform<Plugin>("/plugins", {
       method: "POST",
-      body: { release, enabled },
+      body: installation.registrationBody(),
     }),
   enablePlugin: (id: string, enabled: boolean) =>
     requestPlatform<Plugin>(

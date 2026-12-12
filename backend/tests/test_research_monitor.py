@@ -218,6 +218,29 @@ def test_optional_failure_and_stale_required_evidence(runtime):
     assert call(runtime, "monitor_observe", payload)["state"] == "invalid"
 
 
+@pytest.mark.parametrize("reason", ["incomplete", "stale"])
+def test_no_usable_selected_evidence_cannot_become_a_baseline(runtime, reason):
+    config = scope()
+    config["sources"][0]["required"] = False
+    snapshot = begin(runtime, config)
+    payload = observation(snapshot)
+    if reason == "incomplete":
+        payload["coverage"][0]["complete"] = False
+    else:
+        payload["evidence"][0]["retrievedAt"] = (
+            datetime.fromisoformat(snapshot["cutoffAt"]) - timedelta(hours=2)
+        ).isoformat()
+    result = call(runtime, "monitor_observe", payload)
+    assert result["state"] == "invalid" and not result["shouldResearch"]
+    assert {"optional_source_invalid:sec", "empty_evidence"} <= set(result["warnings"])
+    with runtime[1]() as session:
+        assert session.scalar(select(ResearchHead)) is None
+    current = begin(runtime, config)
+    first_valid = call(runtime, "monitor_observe", observation(current))
+    assert first_valid["state"] == "no_baseline" and first_valid["shouldResearch"]
+    assert not first_valid.get("previousSnapshotId")
+
+
 def test_retrieval_order_and_evidence_id_changes_are_not_material(runtime):
     first = begin(runtime)
     payload = observation(first)

@@ -143,6 +143,41 @@ def test_revision_and_success_outputs_are_immutable(store: PlatformStore):
     assert store.get_run("run-1").output == {"amount": "1.00"}
 
 
+def test_terminal_output_replay_checks_json_types(store: PlatformStore):
+    store.create_run(spec(), "launch-1")
+    store.project_run("run-1", "succeeded", {"flags": [False, 1]})
+    store.project_run("run-1", "succeeded", {"flags": [False, 1.0]})
+    with pytest.raises(ApplicationError) as conflict:
+        store.project_run("run-1", "succeeded", {"flags": [0, 1]})
+    assert conflict.value.code == "run_result_conflict"
+    assert store.get_run("run-1").output["flags"][0] is False
+
+
+@pytest.mark.parametrize(
+    ("field", "code"),
+    [
+        ("input", "evidence_identity_conflict"),
+        ("output", "evidence_result_conflict"),
+        ("metadata", "evidence_result_conflict"),
+    ],
+)
+def test_confirmed_evidence_checks_json_types(store: PlatformStore, field, code):
+    store.create_run(spec(), "launch-1")
+    evidence = ExecutionEvidence(
+        id="node",
+        run_id="run-1",
+        node_id="n",
+        kind="node",
+        status="succeeded",
+        **{field: {"selected": True}},
+    )
+    store.record_evidence(evidence)
+    with pytest.raises(ApplicationError) as conflict:
+        store.record_evidence(evidence.model_copy(update={field: {"selected": 1}}))
+    assert conflict.value.code == code
+    assert getattr(store.get_evidence("node"), field)["selected"] is True
+
+
 def test_read_projection_does_not_decrypt(store: PlatformStore, monkeypatch):
     secret = "controlled-test-secret"
     monkeypatch.setenv("AGENT_PLATFORM_ENCRYPTION_KEY", "test-key-one")
@@ -251,6 +286,11 @@ def test_durable_tool_attempt_tree_and_recovery(store: PlatformStore):
         ).result == success
         await restarted.finish_operation("op", success)
         await restarted.finish_operation("op", success)
+        with pytest.raises(ApplicationError) as conflict:
+            await restarted.finish_operation(
+                "op", ToolResult(status="succeeded", output={"saved": 1})
+            )
+        assert conflict.value.code == "operation_result_conflict"
         with pytest.raises(ApplicationError):
             await restarted.finish_operation("op", unknown)
         with pytest.raises(ApplicationError):

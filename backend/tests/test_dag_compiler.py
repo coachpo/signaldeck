@@ -8,6 +8,7 @@ from app.domain.compiler import compile_package, validate_agent_tool_contract
 from app.domain.definition_parser import parse_package_source
 from app.domain.mappings import evaluate_condition, resolve_mapping
 from app.domain.schema_contract import (
+    DIALECT,
     DomainValidationError,
     materialize_schema,
     validate_schema,
@@ -183,6 +184,51 @@ def test_closed_schema_and_safe_diagnostics() -> None:
 
 
 @pytest.mark.parametrize(
+    ("step", "valid", "invalid"),
+    [
+        (0.1, [0, 0.3, -0.7], [0.31, 0.30000000000000004, 1e-12]),
+        (1e-7, [7e-7, 1e308], [1.5e-7]),
+        (0.3, [0.9, 3], [1e20]),
+    ],
+)
+def test_multiple_of_uses_exact_decimal_numbers(step, valid, invalid) -> None:
+    schema = {"type": "number", "multipleOf": step}
+    for value in valid:
+        validate_value(schema, value)
+    for value in invalid:
+        with pytest.raises(DomainValidationError, match="multipleOf"):
+            validate_value(schema, value)
+
+
+def test_nested_decimal_steps_apply_to_values_and_annotations_with_explicit_dialect() -> None:
+    item = {"$schema": DIALECT, "type": "number", "multipleOf": 0.1}
+    schema = {
+        "type": "object",
+        "properties": {"amounts": {"type": "array", "items": item}},
+        "x-signaldeck-schema": "signaldeck.schema/2",
+        "default": {"amounts": [0.3]},
+        "examples": [{"amounts": [-0.7]}],
+    }
+    assert materialize_schema(schema)["properties"]["amounts"]["items"] == item
+    validate_value(schema, {"amounts": [0.7]})
+    invalid = {"amounts": [0.3, 0.30000000000000004]}
+    with pytest.raises(DomainValidationError, match="multipleOf") as error:
+        validate_value(schema, invalid, "$.parameters")
+    assert error.value.diagnostics[0].path == "$.parameters.amounts.1"
+    with pytest.raises(DomainValidationError, match="multipleOf") as error:
+        validate_schema({**schema, "examples": [invalid]})
+    assert error.value.diagnostics[0].path == "$.examples.0.amounts.1"
+
+
+def test_multiple_of_preserves_number_and_step_validation() -> None:
+    for value in [True, "0.3", float("inf")]:
+        with pytest.raises(DomainValidationError):
+            validate_value({"type": "number", "multipleOf": 0.1}, value)
+    with pytest.raises(DomainValidationError):
+        validate_schema({"type": "number", "multipleOf": 0})
+
+
+@pytest.mark.parametrize(
     "source", ["a: &anchor {}\nb: *anchor", "a: 1\na: 2", "a: !!str x", "a: .nan", "a: 2026-01-01"]
 )
 def test_yaml_unsafe_sources_rejected(source: str) -> None:
@@ -287,6 +333,30 @@ def test_condition_equality_has_json_scalar_semantics(left, right, expected) -> 
         evaluate_condition({"op": "eq", "args": [{"value": left}, {"value": right}]}, {})
         is expected
     )
+
+
+@pytest.mark.parametrize("op", ["eq", "lt", "lte", "gt", "gte"])
+def test_ordered_conditions_agree_with_decimal_equality(op):
+    condition = {"op": op, "args": [{"ref": "nodes.first.output"}, {"value": 10**23}]}
+    actual = evaluate_condition(condition, {"nodes": {"first": {"output": 1e23}}})
+    assert actual is (op in {"eq", "lte", "gte"})
+
+
+@pytest.mark.parametrize("keyword", ["minimum", "multipleOf"])
+def test_mapping_checks_the_same_decimal_constraints_as_the_stored_plan(keyword):
+    value = package()
+    value["agents"]["echo"]["inputSchema"]["properties"]["text"] = {
+        "type": "number",
+        keyword: 10**23,
+    }
+    workflow = value["workflows"]["main"]
+    workflow["inputSchema"] = deepcopy(workflow["inputSchema"])
+    workflow["inputSchema"]["properties"]["text"][keyword] = 1e23
+    compiled = compile_package(value)
+    assert compile_package(compiled.package).content_hash == compiled.content_hash
+    workflow["inputSchema"]["properties"]["text"][keyword] = 10**23 - 1
+    with pytest.raises(DomainValidationError, match="Source does not guarantee"):
+        compile_package(value)
 
 
 def test_nonfinite_mapping_constant_rejected() -> None:
