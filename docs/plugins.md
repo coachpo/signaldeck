@@ -1,5 +1,8 @@
 # 内置插件运行与数据边界
 
+> **读取时机**：改动 Finance 的 Yahoo 行情或新闻查询前，读[Yahoo 行情、新闻与期权](#yahoo-行情新闻与期权)。
+> **适用路径**：`plugins/finance/finance_plugin/providers/yahoo_quote_provider.py`、`plugins/finance/finance_plugin/providers/yahoo_news_provider.py`
+
 从[部署镜像](operations.md#发布与镜像版本)单独运行 [Finance](../plugins/finance/README.md)、[Notes](../plugins/notes/README.md) 或 [Digital Oracle](../plugins/digital_oracle/)，容器命令分别是 `finance`、`notes`、`digital-oracle`。各角色用独立环境，数据库和网络前提见[服务定义](../docker/compose.production.yml)。接入或升级遵守[插件合同](writing-extensions.md#独立接入与升级)。
 
 改动插件目录中的文件（包括 README）、[共享 runtime](../plugins/runtime/plugin_runtime/) 或打包到其中的前端资源会改变对应插件的[制品身份](writing-extensions.md#发布描述)。仅改一个插件不要求升级其余插件。
@@ -34,12 +37,43 @@ Finance 和 Oracle 的非秘密 provider 配置也参与制品身份计算，改
 
 ## 来源边界
 
-- [FRED：观测期与修订版本](plugins/fred.md)
-- [Kalshi 与预测事件：报价和历史比较](plugins/prediction-events.md)
-- [Reddit：历史样本与修订](plugins/reddit.md)
-- [SEC 申报与原文覆盖](plugins/sec.md)
-- [Treasury：月均利率与检索边界](plugins/treasury.md)
-- [Yahoo：行情、新闻、快照和期权链](plugins/yahoo.md)
+### FRED 可用版本
+
+FRED 的观测日期与[当时可知的修订版本](https://fred.stlouisfed.org/docs/api/fred/realtime_period.html)不同，均不是发布时间。按原序列解释单位、频率、季调和年化。Oracle 的宏观利率查询在多个序列间分摊返回限额。
+
+`research_macro_evidence` 只取 FRED；按截止时刻之前最后一个完整纽约日选取可用版本。多序列[共用请求预算](../plugins/digital_oracle/oracle_plugin/research_macro.py)，先返回的序列可能耗尽预算。
+
+### 预测事件与 Kalshi 报价
+
+[预测事件](writing-extensions.md#financeoracle-研究合同)的自由搜索不能代替明确的合约与规则记录。缺少报价时间或规则时不能作历史比较。
+
+Kalshi 按[定点报价](https://docs.kalshi.com/getting_started/orderbook_responses)解释合约数和价格；NO 买价折算为 YES 卖价后再取深度，空边不从另一个快照补齐。
+
+### Reddit 的历史样本
+
+Reddit 公开搜索只提供有限样本，不能从当前票数或评论数反推历史。按日期限制时排除无法确定发布时间或无法确定修订满足截止条件的条目。
+
+### SEC 申报与原文覆盖
+
+Finance 的财务事实取自 [SEC companyfacts](https://www.sec.gov/search-filings/edgar-application-programming-interfaces)。标准公司级概念不覆盖所有分部或定制披露；不同资本开支口径不能替换，短债缺失不按零计。Oracle 的 Form 4 摘要只处理非衍生交易；未检出记录不表示没有其他交易。
+
+[原文采集](writing-extensions.md#financeoracle-研究合同)受格式、大小、发布时间和节选范围限制。自动发现的 HTML 和纯文本申报均优先使用申报目录的接收时刻；仅在缺少该时刻时才使用 HTML 的发布时间。发布时刻等于或晚于截止时刻的原文不返回正文或证据。无法确认发布时间时标为 `publication_unknown`，不得据此认定历史可用。用户指定 URL 不能证明发布者权威。
+
+### Treasury 月均利率
+
+Oracle 的 Treasury 月均利率按证券类别和描述区分，不是到期收益率曲线。按记录日期筛选不能证明当时已发布或未修订。
+
+查询指定序列时，所有分页共用一次 [`DIGITAL_ORACLE_PROVIDER_TIMEOUT`](#外部数据配置) 时间预算。在有限分页中未找到某个序列，不代表没有数据。
+
+### Yahoo 行情、新闻与期权
+
+Finance 用日线的常规开盘时刻和周、月线的交易所本地零点标记行情，不能把标签当成收盘时刻。Yahoo 新闻剔除无有效发布时间的文章并报告数量。
+
+锁定的 [yfinance](../plugins/finance/uv.lock) 会在进程中缓存历史结束窗口和相同搜索，改 OHLCV 与新闻查询时须保留重新取数的能力。
+
+持有人、内部人交易及分析师预期不可回溯，见[快照限制](writing-extensions.md#finance-持仓分析师预期与内部人交易合同)。
+
+Oracle 的 Yahoo 期权链即使请求 `includeGreeks`，锁定的客户端也只提供隐含波动率。
 
 ## 资源范围
 

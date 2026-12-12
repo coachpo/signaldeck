@@ -99,23 +99,59 @@ MCP `notifications/cancelled` 必须与当前 `tools/call` 的请求、协议和
 
 ## Notes 来源与检索合同
 
-详见[Notes 来源与检索合同](writing-extensions/notes-provenance.md)。
+[Notes 写入声明](../plugins/notes/notes_plugin/main.py)省略来源类别时记为 `unclassified`，不得从内容反推。只有 `derived` 可带非空引用；插件验证每项来源均是授权集合内已存在的不可变笔记，缺失或跨集合时整次拒绝。引用存在不代表模型读过或核实了其内容。来源、笔记和操作回执的事务边界见[数据模型](data-model.md#插件业务数据)。
+
+MCP 检索默认包含整理结果，`includeDerived=false` 仍保留原始与未分类笔记。顶层 `sourceNoteIds` 精确标识本次返回的笔记，工作流应将其映射到派生笔记的来源，不让模型编造 ID。
 
 ## Finance/Oracle 研究合同
 
-详见[Finance/Oracle 研究合同](writing-extensions/research-evidence.md)。
+[Finance](../plugins/finance/finance_plugin/research_evidence.py) 与 [Oracle](../plugins/digital_oracle/oracle_plugin/research_documents_evidence.py) 独立实现同一闭合的 v1 证据合同。保留十进制值、单位、事实期间、来源定位、申报版本与派生引用。精确发布时间与日精度公开日期互斥；`availableByDate` 是版本可用上界，不是发布时间。`verified` 不代表独立审计，用户材料不能自行提升为已核实来源。
+
+Finance 的申报事实与 Oracle 的原文、预测合约、宏观序列须保留[来源边界](plugins.md#来源边界)。同时提供证券代码和 CIK 时必须匹配，不能取其他发行人的申报。
+
+[证据合并](../plugins/finance/finance_plugin/research_collection.py)同时返回完整证据和有界[模型投影](../plugins/finance/finance_plugin/research_context.py)。保留整体及单条截断标记，不能以投影覆盖完整集合或改写数字、单位、期间和原编号。按收盘价与申报股数推算的估值没有对账期间股数变化，只是未核实估计。
+
+[报告编译](../plugins/finance/finance_plugin/research_report_validation.py)使用完整证据，限制公式、单位、期间和阈值来源。单条语义不成立的论断被排除并标记缺口，不修补原值，也不放宽外层、来源或数量校验。叙述和历史对比未经事实核实；规范正文由插件生成。去重来源数不等于独立事实数、印证强度或置信度。
+
+[研究写入](../plugins/finance/finance_plugin/research_tools.py)按调用身份和资源范围去重。与其他任务报告一样不可覆盖；普通创建与上传不能伪造 `researchSnapshotId`。监测写入的原子性、基线与报告绑定见[数据模型](data-model.md#插件业务数据)。市场采集即使只读，也须验证证券授权。
 
 ## Finance 研究争议合同
 
-详见[Finance 研究争议合同](writing-extensions/research-discussion.md)。
+`research_report_compile` 省略 `discussion` 时不生成争议章节，也不因此产生缺口。传入时将各阶段原始记录编入同一规范正文。
+
+阶段和条目见[争议模型](../plugins/finance/finance_plugin/research_discussion_models.py)。未提供某阶段或传 `{}` 都表示阶段缺失，产生资料缺口；有集合则按实际记录校验，空论点集合不等于阶段失败。
+
+证据数组可为空；给出的引用必须经过本次截止、证券及派生依赖检查。省略可选项时不要发送显式 `null`。
+
+双方逐项回应对方原始论点，风险复核与裁决各自覆盖全部原始论点。编号重复、目标未知或对错方、遗漏及不可用证据进入 `dataGaps`，不删除原记录；明确未决本身不是结构错误。
+
+各阶段由调用方分别提交原始输出，不能由裁决模型重新编造完整过程。编译器保证记录完整性与引用资格，不判断论证是否有说服力，也不验证预测方向。所有定性内容标为未核实；含数字或阈值的定性文字触发缺口检测，数值论断必须走 `claims/thresholds` 的校验路径。争议章节写入报告的 `content`，保存、读取、下载和监测报告绑定都使用同一正文。
 
 ## Finance K 线事件合同
 
-详见[Finance K 线事件合同](writing-extensions/price-events.md)。
+`signaldeck/finance/price_events_lookup` 只读已完成交易日的美股日线，按闭合规则识别事件并可生成中文摘要。证券与相对强弱基准都须在[资源授权](plugins.md#资源范围)内。事件描述价格事实，不预测、回测或给出交易建议。
+
+`asOfDate` 按纽约日期解释，省略时截至当前时刻，拒绝未来日期。`windowSessions` 只限制报告窗口。省略 `symbols` 会扫描全部授权证券，仅返回命中者；清单为空或规范化后超过 50 只时拒绝。完全相同的规则去重，多个相对强弱规则只能使用同一个基准。
+
+规则参数、默认值和输出字段见 [闭合模型](../plugins/finance/finance_plugin/price_event_contracts.py)，计算语义见[规则实现](../plugins/finance/finance_plugin/price_event_rules.py)。
+
+`minBaseSessions` 按被突破的前期极值距离当前的交易日数过滤，避免在趋势中连续重复报告突破。`engulfing` 与 `pin_bar` 按形态前一日与 `trendSessions` 个交易日前的收盘价比较前置趋势；设为 `0` 时取消趋势条件。
+
+当日纽约时间到 16:30 才纳入计算，单次读取有[历史窗口限制](../plugins/finance/finance_plugin/price_event_tools.py)。按拆股和分红复权，并以最后一个完成交易日的价格为基准，早期价格可能因后续分红下调；[复权因子](../plugins/finance/finance_plugin/price_series.py)需容忍浮点噪声，以免凭空产生新高或新低。缺少任一正值复权收盘价时，该证券改用仅拆股调整的价格并告警；基准同理。事件方向指事件本身，例如向上缺口被回补是下行事件。
+
+摘要和输出区分最近的**已完成**交易日、实际扫描证券和截断前命中数量；休市或未完成时注明。保留复权口径并给出原始收盘价用于对照。行情不可用、历史/成交量不足、基准缺日、缺少分红复权、异常与截断均显式告警，不生成替代数据；价格非正的数据剔除，其余异常 K 线保留并告警。
+
+限制：只有日线；Yahoo 历史数据是当前版本，不是时点存档；分红复权依赖 provider 的复权收盘价，provider 未计入的公司行为仍可能表现为跳空；单根错误报价无法与真实波动自动区分。
 
 ## Finance 持仓、分析师预期与内部人交易合同
 
-详见[Finance 持仓、分析师预期与内部人交易合同](writing-extensions/holder-estimate-snapshots.md)。
+`holders_lookup`、`analyst_estimates_lookup` 和 `insider_data_lookup` 每次只读[获授权的证券](plugins.md#资源范围)。持仓与一致预期是取数当时的快照，不能据此回答过去某日的持仓或预期；结果不构成交易建议。
+
+- [持仓模型](../plugins/finance/finance_plugin/holder_contracts.py)区分公司整体比例与 provider 列出的最大机构和基金持有人。其 `reportDate` 是各持有人最近一期定期申报的日期，彼此可以不同。
+- [分析师预期模型](../plugins/finance/finance_plugin/estimate_contracts.py)采用 provider 在取数时的财季与财年定义，区分未来期间的预测、已公布季度的实际数据和评级变动。评级和预期有取数时间，不表示当时公开于历史任一日。
+- `insider_data_lookup` 按交易日期从新到旧返回，`startDate` 和 `endDate` 限定的是交易日期。`transactionType` 和 `price` 取自 provider 的交易描述；描述给出价格区间时不填单一价格。provider 只给交易日期、没有申报时间时，结果省略 `filedAt` 并给出 `insider_filing_time_unavailable` warning。
+
+百分比字段是百分数，例如 `7.97` 表示 7.97%。[持仓](../plugins/finance/finance_plugin/holder_tools.py)和[分析师预期](../plugins/finance/finance_plugin/estimate_tools.py)都区分上游读取失败和未返回数据：两者均告警，不生成替代数据。
 
 ## 独立接入与升级
 
