@@ -24,25 +24,24 @@ Script paths below are relative to this skill. Run them from the repository root
 
 1. Read `docs/operations.md`, `CONTRIBUTING.md` and the affected guides. Preserve unrelated local work. Merge, commit and push only within the current authorization, and reach a clean `main` identical to `origin/main`.
 2. Confirm the latest `main` CI is green before releasing: the tag's image workflow refuses to publish when the release commit's CI is not green, and a red `main` usually stays red.
-3. Run `$signaldeck-ops-inspect` for preflight: current image and version, health, pins, databases, counts, backup capacity and drift.
+3. For a rollout, run `$signaldeck-ops-inspect` with the verified `--host` and `--project` for preflight: current image and version, health, pins, databases, counts, backup capacity and drift.
 
 ## Release stage
 
-1. Run `python3 scripts/signaldeck_release.py plan --spec <patch|minor|major|X.Y.Z>`.
+1. Run `python3 scripts/signaldeck_release.py plan --spec <patch|minor|major|X.Y.Z> --host <inspection-host>`.
 2. Read [references/release-manifest.md](references/release-manifest.md).
-3. Run `python3 scripts/signaldeck_release.py execute --spec <spec> --confirm-release <tag>` once. It runs `release.sh`, waits for the release commit's CI and the tag's `Docker Images` workflow (up to `--timeout-seconds`, default 3600), verifies the published image on the host, and writes the manifest under ignored `artifacts/evidence/signaldeck-ops/releases/`.
-4. If the tag and images were published but writing the manifest failed, use `recover --spec X.Y.Z --confirm-release vX.Y.Z`; it validates only and never re-tags, pushes or rebuilds.
+3. Run `python3 scripts/signaldeck_release.py execute --spec <spec> --confirm-release <tag> --host <inspection-host>` once. It runs `release.sh`, waits for the release commit's CI and the tag's `Docker Images` workflow (up to `--timeout-seconds`, default 3600), verifies the published image on the host, and writes the manifest under ignored `artifacts/evidence/signaldeck-ops/releases/`.
+4. If the tag and images were published but writing the manifest failed, use `recover --spec X.Y.Z --confirm-release vX.Y.Z --host <inspection-host>`; it validates only and never re-tags, pushes or rebuilds.
 
 ## Rollout stage
 
-1. Run `python3 scripts/signaldeck_rollout.py plan --manifest <published.json>`.
-2. Read [references/rollout-gates.md](references/rollout-gates.md); for `capy`, also read [../signaldeck-ops-inspect/references/capy.md](../signaldeck-ops-inspect/references/capy.md).
-3. Run `execute` with the printed token. Default observation is 300 seconds. The rollout replaces only the application image; when the plugin comparison reports a changed plugin, follow [references/plugin-upgrade.md](references/plugin-upgrade.md) as a separate, explicitly authorized step.
+1. Run `python3 scripts/signaldeck_rollout.py plan --manifest <published.json> --host <host> --project <project>`.
+2. Read [references/rollout-gates.md](references/rollout-gates.md). The rollout requires a verified target using the deployment-repository layout. [Do not use the legacy default host](../signaldeck-ops-inspect/references/capy.md).
+3. Run `execute` with the printed token and the same `--host` and `--project`. Default observation is 300 seconds. The rollout replaces only the application image; when the plugin comparison reports a changed plugin, follow [references/plugin-upgrade.md](references/plugin-upgrade.md) as a separate, explicitly authorized step.
 4. On failure, report the failed stage and the recorded rollback command ([failure behavior](references/rollout-gates.md#failure-behavior)). Do not roll back or restore without an explicit decision.
 
 ## Completion
 
-- Never create a GitHub Release, rerun failed workflows, force-push, deploy `latest`, run `deploy.sh restart` or `deploy.sh force` ([pitfalls](../signaldeck-ops-inspect/references/capy.md#deploysh-pitfalls)) or `docker compose down -v`, or upgrade plugins inside an application rollout.
-- Replace the previous deployment paragraph in `docs/operations.md` (`## 已有实例`) with the observed identity: release tag, immutable application image and how it is pinned, the running plugin builds, pending plugin upgrades and the verification time. Gate results and backup IDs stay in the rollout evidence. Commit or push that change only when covered by the current authorization.
-- When the deployment repository documents the running release (for example `signaldeck/README.md` on `capy`), update that document within its own repository rules.
+- Never create a GitHub Release, rerun failed workflows, force-push, deploy `latest`, run `deploy.sh restart` or `deploy.sh force` or `docker compose down -v`, or upgrade plugins inside an application rollout.
+- When the deployment repository documents the running release, update that document within its own repository rules. Gate results and backup IDs stay in the rollout evidence. Commit or push only when authorized.
 - Lead the handoff with tag and release SHA, CI and image evidence, the immutable image, backup identity, gate results, plugin comparison, stopped or unverified states and required operator actions.

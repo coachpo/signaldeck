@@ -2,11 +2,11 @@
 
 ## 部署边界
 
-SignalDeck 当前用于可信内网的单一操作者。应用、Core API 和网关开放的插件业务 API 不要求口令；工具授权、凭据加密、业务 scope 与内部接口隔离不因此放宽。不要直接暴露给公网。若增加外部用户、不可丢弃数据、正式生产流量或明确兼容承诺，重新评估访问边界、开发档位、数据恢复和升级约束。当前未核实外部用户或不可丢弃数据是否存在。
+SignalDeck 面向可信内网的单一操作者。应用、Core API 和网关开放的插件业务 API 不要求口令；工具授权、凭据加密、业务 scope 与内部接口隔离不因此放宽。不要直接暴露给公网。若增加外部用户、不可丢弃数据、正式生产流量或明确兼容承诺，重新评估访问边界、开发档位、数据恢复和升级约束。
 
 [源码本地栈](../README.md#快速开始)使用开发版 Temporal；服务器使用已发布的镜像和 [生产 Compose](../docker/compose.production.yml)。独立应用/插件角色见[架构](../ARCHITECTURE.md)。服务器不编译源码；固定 Core worker 首次补建执行环境时需要访问锁文件中的公共下载源，之后复用已保留的环境和缓存。
 
-维护中的 capy 实例不按本文操作，而是由部署仓库的 `deploy.sh` 和 `.agents/skills/` 下的三个运维 skill 管理，见 [capy 适配说明](../.agents/skills/signaldeck-ops-inspect/references/capy.md)。
+仓库当前未记录仍在运行的服务器实例。巡检、部署或恢复前，先核实本次任务指定的主机、Compose 项目与配置布局。
 
 ## 发布与镜像版本
 
@@ -86,8 +86,7 @@ Temporal Server 1.31.2 使用 PostgreSQL 主库和 visibility 库，schema 目�
 
 切换后若版本、schema、进程、数据或实际执行验证失败，停止推进并保留现场；经明确授权后，按失败类型回退上一镜像引用并同步持久 pin，或恢复一致的一组数据。回退不自动修复数据，不覆盖写入不明的记录。恢复后逐项验证镜像、健康、凭据可解析、历史结果与证据可读、等待中的执行能由其冻结制品继续；不要只检查容器是否启动。
 
-- capy 使用[只读巡检](../.agents/skills/signaldeck-ops-inspect/SKILL.md)、[带门禁发布部署](../.agents/skills/signaldeck-release-deploy/SKILL.md)和[备份与隔离恢复演练](../.agents/skills/signaldeck-backup-restore/SKILL.md)。具体[切换和回退门禁](../.agents/skills/signaldeck-release-deploy/references/rollout-gates.md)仅用于该部署仓库布局。
-- 本仓库的生产 Compose 模板不使用 capy 专用备份/部署工具；实际部署需为本布局核实备份及恢复办法。使用私有 GHCR 包前在目标主机核实拉取权限；仓库本身不能证明包的可见性。
+本仓库的生产 Compose 模板不适用仅支持外部部署仓库布局的备份和部署工具。实际部署需为本布局核实备份及恢复办法。使用私有 GHCR 包前在目标主机核实拉取权限；仓库本身不能证明包的可见性。
 
 ## 健康检查与本地验证
 
@@ -110,7 +109,3 @@ backend/.venv/bin/python docker/verify_deployment.py --app-image signaldeck:loca
 ```
 
 验证器只使用本机 Unix socket Docker 上下文，以随机项目名、端口和密码启动 `compose.production.yml`，不读取仓库 `.env`，不调用模型或外部 provider，结束时只删除本次自有的容器、网络和卷。它启用全部三个插件角色，核对无口令访问、数据库角色隔离、插件挂载与登记、一次真实 Notes 任务、SIGTERM 平滑停止、容器重建后的计划、Temporal 历史、Core 制品与产物，以及执行服务离线时的历史读取。`--plugin-image <镜像>` 让插件角色使用另一个镜像，默认与 `--app-image` 相同。何时运行见[贡献指南](../CONTRIBUTING.md#检查测试与构建)。
-
-## 已有实例
-
-上次观测（2026-09-22）：capy 实例（部署仓库 `coachpo/curse` 的 `signaldeck` Compose 项目，拓扑见 [capy 适配说明](../.agents/skills/signaldeck-ops-inspect/references/capy.md)）运行应用镜像 `ghcr.io/coachpo/signaldeck:v0.3.0@sha256:e0b79875dbed2b126f9d8a8e7c22a20b953e7f5e71e6b528d42aa11d2db671a3`，由该仓库 `signaldeck/backend.env` 的 `SIGNALDECK_VERSION` 固定。应用与插件共用同一个制品，各插件由各自的 `SIGNALDECK_FINANCE_VERSION`、`SIGNALDECK_NOTES_VERSION` 和 `SIGNALDECK_ORACLE_VERSION` 独立固定在 `backend.env`，不跟随 `SIGNALDECK_VERSION`。Finance 1.7.0（服务 `finance-79501302`）运行 v0.3.2 镜像 `sha-795013021e2d3218e81b1ac68743bdffc87a31ba@sha256:c456741dd34f0a99f1ab2b376f954813a90fd46b690ddefd5901a07ec931df53`，Digital Oracle 1.1.0（`digital-oracle-f8e0f9a1`）运行 v0.3.1 镜像 `sha-f8e0f9a1c30e845cddbfdf6639f54432556287ac@sha256:9280d5dcc60079791430f329e9c032af01e9073edb3db72a827e1c68986325e9`，Notes 1.3.1（`notes-6198bd5c`）仍运行 `sha-6198bd5c785b62f0e8a2f0cf6ad42673ab9bd343`。仍有 Run 绑定被取代的 Finance 1.5.1，所以它的服务 `finance-6198bd5c` 以固定镜像在 `legacy-plugins` profile 下继续运行，`COMPOSE_PROFILES` 含该 profile。没有待升级的插件。这不是实时探针；操作前用只读巡检复核身份、数据、健康与待升级版本。

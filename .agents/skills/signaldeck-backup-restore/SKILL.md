@@ -13,7 +13,7 @@ Produce a verified, secret-safe backup of one SignalDeck Compose project; prove 
 
 The scripts support only the deployment-repository layout: one Compose file at `<deploy root>/<stack>/compose.yml` with `backend.env` and `plugin-defaults.json` beside it, and backups under `<deploy root>/backups/` unless `--backup-root` names another absolute path. A stack whose env file is `.env`, or a host run from `docker/compose.production.yml` with `~/.config/signaldeck/production.env`, is outside this layout; a backup there would omit the env file and its encryption key.
 
-Script paths below are relative to this skill; run them from the repository root as `python3 .agents/skills/signaldeck-backup-restore/scripts/<script>.py`.
+Script paths below are relative to this skill; run them from the repository root as `python3 .agents/skills/signaldeck-backup-restore/scripts/<script>.py`. Pass the verified target explicitly; [do not use the legacy default host](../signaldeck-ops-inspect/references/capy.md).
 
 ## Authorization
 
@@ -27,18 +27,16 @@ Script paths below are relative to this skill; run them from the repository root
 
 1. Run `python3 scripts/signaldeck_backup.py plan --host <host> --project <project>`.
 2. Prefer `quiesced` for upgrade and rollback points. `online` is allowed only when the caller accepts that writes after the dump are outside the restore point.
-3. Read [references/backup-manifest.md](references/backup-manifest.md), then run `execute` with `--confirm-backup`. A valid backup writes its manifest last. A quiesced backup leaves `app`, `dispatcher`, `worker` and `temporal` stopped for the caller's cutover unless `--restart-on-success` is given; on failure it restarts them.
+3. Read [references/backup-manifest.md](references/backup-manifest.md), then run `execute` with `--confirm-backup` and the same `--host` and `--project`. A valid backup writes its manifest last. A quiesced backup leaves `app`, `dispatcher`, `worker` and `temporal` stopped for the caller's cutover unless `--restart-on-success` is given; on failure it restarts them.
 4. If backup or the restart fails, report both failures and the final observed service state.
 
 ## Restore drill
 
-Run `python3 scripts/signaldeck_restore_check.py plan --manifest <remote manifest.json>`, then `execute` with the printed `--confirm-drill` token. It restores every dump into a throwaway container of the same PostgreSQL image, compares row counts with a quiesced manifest and lists every volume archive.
+Run `python3 scripts/signaldeck_restore_check.py plan --manifest <remote manifest.json> --host <host>`, then `execute` with the printed `--confirm-drill` token and the same `--host`. It restores every dump into a throwaway container of the same PostgreSQL image, compares row counts with a quiesced manifest and lists every volume archive.
 
 ## Retention
 
-Use `python3 scripts/signaldeck_prune_backups.py` with [references/retention.md](references/retention.md). Keep the newest three complete, byte-verified managed backups; incomplete, unmanaged, malformed and symlinked paths are never deleted. Without explicit prune authorization, report retention as `not_requested`.
-
-For `capy`, read [../signaldeck-ops-inspect/references/capy.md](../signaldeck-ops-inspect/references/capy.md).
+Use `python3 scripts/signaldeck_prune_backups.py` with explicit `--host` and `--project`, following [references/retention.md](references/retention.md). Keep the newest three complete, byte-verified managed backups; incomplete, unmanaged, malformed and symlinked paths are never deleted. Without explicit prune authorization, report retention as `not_requested`.
 
 ## Completion
 

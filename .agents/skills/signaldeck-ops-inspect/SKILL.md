@@ -14,8 +14,8 @@ Produce a timestamped, secret-safe snapshot and a concise report of current fact
 ## Inspect
 
 1. Resolve the repository root and read the root `AGENTS.md`, `release.sh` and `docs/operations.md`.
-2. Read [references/evidence-contract.md](references/evidence-contract.md). Read [references/capy.md](references/capy.md) for work on `capy` or the `signaldeck` Compose project there.
-3. From the repository root, run `python3 .agents/skills/signaldeck-ops-inspect/scripts/signaldeck_ops_snapshot.py --check` with the requested `--host` and `--project` (defaults `capy` and `signaldeck`). `--repo-root` defaults to the current directory; from anywhere else the version surfaces read as missing and `--check` fails. Use stdout by default; use `--output` only when retained evidence was requested, under ignored `artifacts/evidence/signaldeck-ops/`.
+2. Read [references/evidence-contract.md](references/evidence-contract.md) and verify the host and Compose project named for this task. [The legacy default host is retired](references/capy.md).
+3. From the repository root, run `python3 .agents/skills/signaldeck-ops-inspect/scripts/signaldeck_ops_snapshot.py --check --host <host> --project <project>`. `--repo-root` defaults to the current directory; from anywhere else the version surfaces read as missing and `--check` fails. Use stdout by default; use `--output` only when retained evidence was requested, under ignored `artifacts/evidence/signaldeck-ops/`.
 4. Treat discovered Compose labels, mounts, image identity, health, databases and counts as observation-time truth. Treat adapter values as assertions to verify.
 
 ## Autonomy

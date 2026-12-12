@@ -34,8 +34,7 @@ SignalDeck 的 commit、push 和现有实例的数据删除、重置或迁移需
 ### 实例和环境标识
 
 - `signaldeck-target-local` 和既有 `:local` 镜像属于用户运行栈。另一个检出或 worktree 启动前设独立的 `COMPOSE_PROJECT_NAME`、`SIGNALDECK_DATA_DIR`、`APP_PORT`、`TEMPORAL_UI_PORT` 和 `SIGNALDECK_LOCAL_IMAGE_PREFIX`；沿用同一组值管理这一实例。
-- `capy` 上 `coachpo/curse` 的 `signaldeck` Compose 项目（内网应用 `192.168.1.222:8089`）是真实操作者实例，不作为可丢弃测试目标。`signaldeck/backend.env`、`SIGNALDECK_VERSION`、`SIGNALDECK_FINANCE_VERSION`、`SIGNALDECK_NOTES_VERSION` 和 `SIGNALDECK_ORACLE_VERSION` 是配置身份。仅可用已获准方式核对，不推断当前健康或数据状态。
-- [服务器配置模板](docker/compose.production.yml)使用 `SIGNALDECK_IMAGE` 与 `SIGNALDECK_PLUGIN_IMAGE`，私有配置由 `docker/create_env.py` 生成 `production.env`。数据库标识以 [初始化脚本](docker/init-target-databases.sh)为准：`signaldeck_core`、`signaldeck_finance`、`signaldeck_notes`、`signaldeck_temporal`、`signaldeck_temporal_visibility`。仓库无自动部署分支：`main` 跑 CI，`v*` 发布镜像。没有仓库证据确认另有公网或正式生产实例；遇到真实流量、数据、明确的生产配置或用户说明时按[部署边界](docs/operations.md#部署边界)重新核实。
+- [服务器配置模板](docker/compose.production.yml)使用 `SIGNALDECK_IMAGE` 与 `SIGNALDECK_PLUGIN_IMAGE`，私有配置由 `docker/create_env.py` 生成 `production.env`。数据库标识以 [初始化脚本](docker/init-target-databases.sh)为准：`signaldeck_core`、`signaldeck_finance`、`signaldeck_notes`、`signaldeck_temporal`、`signaldeck_temporal_visibility`。仓库无自动部署分支：`main` 跑 CI，`v*` 发布镜像。没有仓库证据确认有公网或正式生产实例；遇到真实流量、数据、明确的生产配置或用户说明时按[部署边界](docs/operations.md#部署边界)重新核实。
 - app、Core 与网关公开的插件 API 不要求口令，只能留在可信网络。不得把仓库根 Compose 用作服务器部署入口。
 
 ## 凭据处理
